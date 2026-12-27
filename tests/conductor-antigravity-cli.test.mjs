@@ -9,6 +9,7 @@ const AGENTS = [
   { id: 'antigravity', name: 'Antigravity CLI' },
   { id: 'claude-code', name: 'Claude Code' },
   { id: 'codex', name: 'Codex CLI' },
+  { id: 'workbuddy', name: 'WorkBuddy' },
 ]
 
 function createHarness(t, { onLead, onMember, onCli, probeModels } = {}) {
@@ -1062,4 +1063,66 @@ test('native: Codex private chat marks only its own generated session folder for
   await sendGroupMessage(native, sessionId, '再次只读测试', 'codex-linked')
   assert.equal(seen.length, 2)
   assert.equal(seen[1].managedRoom, false)
+})
+
+test('native: WorkBuddy grants are per room and per member; model overrides work independently', async t => {
+  const seen = []
+  let writerId, readerId
+  const { native, dir } = createHarness(t, {
+    onCli: req => { seen.push(req); return 'ok' },
+    onLead: async ({ sessionId, native }) => {
+      const results = JSON.parse(await native.delegate(sessionId, [
+        { memberId: writerId, goal: 'writer' }, { memberId: readerId, goal: 'reader' },
+      ]))
+      return results.map(result => result.reply).join(' / ')
+    },
+  })
+  const { connection } = await native.command('cli-save', { agentId: 'workbuddy', name: 'WorkBuddy', model: 'hy4' })
+  assert.equal(connection.model, 'hy4')
+  const { bot: lead } = await native.command('bot', { model: 'm', provider: 'p', nickname: 'leader' })
+  const { bot: writer } = await native.command('bot', { kind: 'cli', connectionId: connection.id, nickname: 'writer', cliModel: 'gpt-6-luna' })
+  const { bot: reader } = await native.command('bot', { kind: 'cli', connectionId: connection.id, nickname: 'reader' })
+  writerId = writer.id; readerId = reader.id
+  const makeRoom = title => native.command('create', { title, leadId: lead.id, memberIds: [writerId, readerId] })
+  const { room } = await makeRoom('test room')
+  const { room: room2 } = await makeRoom('other room')
+  assert.equal(room.members.find(m => m.id === writerId).workbuddyEdit, false)
+  await assert.rejects(native.command('workbuddy-edit', { roomId: room.id, id: lead.id, enabled: true }), /仅支持/)
+  await assert.rejects(native.command('workbuddy-edit', { roomId: room.id, id: writerId, enabled: 'true' }), /有效/)
+  const enabled = await native.command('workbuddy-edit', { roomId: room.id, id: writerId, enabled: true })
+  assert.equal(enabled.room.members.find(m => m.id === writerId).workbuddyEdit, true)
+  assert.equal(enabled.room.members.find(m => m.id === readerId).workbuddyEdit, false)
+  await sendGroupMessage(native, room.id, '第一轮', 'r1')
+  assert.equal(seen.length, 2)
+  assert.equal(seen.find(r => r.connection.model === 'gpt-6-luna').workbuddyEdit, true)
+  assert.equal(seen.find(r => r.connection.model === 'hy4').workbuddyEdit, false)
+  seen.length = 0
+  await sendGroupMessage(native, room2.id, '另一个群', 'r2')
+  assert.equal(seen.length, 2)
+  assert.ok(seen.every(r => !r.workbuddyEdit))
+  const direct = await native.command('direct', { id: writerId })
+  seen.length = 0
+  await sendGroupMessage(native, direct.sessionId, '私聊', 'r3')
+  assert.equal(seen[0].workbuddyEdit, false)
+  // Changing the executable invalidates grants instead of silently moving them.
+  await native.command('cli-save', { ...connection, executable: '/new/codebuddy' })
+  assert.equal((await native.command('view', { roomId: room.id })).room.members.find(m => m.id === writerId).workbuddyEdit, false)
+  await native.command('workbuddy-edit', { roomId: room.id, id: writerId, enabled: true })
+  await native.command('workbuddy-edit', { roomId: room.id, id: writerId, enabled: false })
+  seen.length = 0
+  await sendGroupMessage(native, room.id, '关闭后', 'r4')
+  assert.ok(seen.every(r => !r.workbuddyEdit))
+  await assert.rejects(native.command('cli-save', { agentId: 'workbuddy', model: '--bad' }), /模型须/)
+  await native.command('workbuddy-edit', { roomId: room.id, id: writerId, enabled: true })
+  const { symlinkSync, mkdirSync } = await import('node:fs')
+  const external = join(dir, 'outside')
+  mkdirSync(external)
+  const cwd = seen[0].cwd
+  rmSync(cwd, { recursive: true })
+  symlinkSync(external, cwd, 'junction')
+  assert.equal((await native.command('view', { roomId: room.id })).room.members.find(m => m.id === writerId).workbuddyEdit, false)
+  await assert.rejects(native.command('workbuddy-edit', { roomId: room.id, id: writerId, enabled: true }), /独立会话目录/)
+  seen.length = 0
+  await sendGroupMessage(native, room.id, '目录被更换', 'r5')
+  assert.ok(seen.length === 2 && seen.every(r => !r.workbuddyEdit))
 })

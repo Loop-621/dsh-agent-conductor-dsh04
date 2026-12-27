@@ -193,6 +193,15 @@ window.__ModuleLoader__.load({
       "留空，从 PATH 查找 ": "Leave blank to find on PATH: ",
       "默认任务时限": "Default time limit",
       "Codex 模型（可选）": "Codex model (optional)",
+      "WorkBuddy 模型（可选）": "WorkBuddy model (optional)",
+      "留空，使用 WorkBuddy 默认配置": "Leave blank to use the WorkBuddy default",
+      "本次配置的模型参数：": "Configured model parameter: ",
+      "CLI 默认（未指定）": "CLI default (not specified)",
+      "请使用本机 CLI 的 /model 中显示的准确模型 ID；参数不等于服务端实际模型。": "Use the exact model ID shown by /model in your CLI; the parameter does not prove the server-side model.",
+      "WorkBuddy 本群编辑授权": "WorkBuddy file editing in this group",
+      "默认不额外授权。打开后仅为选中的本群成员启动 acceptEdits；不会修改全局设置或跳过终端审批。仅支持未关联工作区的自动会话目录。此选项独立于 DSH 输入框权限。": "No extra grant by default. Enable acceptEdits for this member of this group only. Global settings and shell approvals are unchanged. Only automatic session folders without a linked workspace are supported. Independent of DSH composer permissions.",
+      "已授权文件编辑（本群）": "File edits authorized (this group)",
+      "未额外授权": "No additional grant",
       "模型（可选）": "Model (optional)",
       "推理强度（可选）": "Reasoning effort (optional)",
       "跟随默认": "Follow default",
@@ -2228,9 +2237,9 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
                 setEffortNotice(false)
               } },
                 option('', t('选择已保存的连接')), ...connections.map(c => option(c.id, c.name)))),
-              ['codex', 'gemini', 'antigravity'].includes(connection?.agentId) && h(React.Fragment, null,
+              ['codex', 'gemini', 'antigravity', 'workbuddy'].includes(connection?.agentId) && h(React.Fragment, null,
                 h('label', null,
-                  t(connection.agentId === 'gemini' ? 'Gemini 模型或思考别名（可选）' : connection.agentId === 'antigravity' ? '模型（可选）' : 'Codex 模型（可选）'),
+                  t(connection.agentId === 'gemini' ? 'Gemini 模型或思考别名（可选）' : connection.agentId === 'antigravity' ? '模型（可选）' : connection.agentId === 'workbuddy' ? 'WorkBuddy 模型（可选）' : 'Codex 模型（可选）'),
                   discovery.models.length > 0
                     ? h(React.Fragment, null,
                       h('select', { name: 'cliModel', value: cliModelSelectValue, onChange: e => updateCliModel(e.target.value) },
@@ -2256,6 +2265,9 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
                     type: 'button', className: 'dshc-text-btn', disabled: discovery.loading, onClick: () => discovery.refresh(),
                   }, discovery.loading ? t('正在刷新模型…') : t('刷新模型'))),
                 discovery.error && h('p', { role: 'alert', className: 'dshc-group-error' }, discovery.error)),
+              ['codex', 'workbuddy'].includes(connection?.agentId) && h('p', { className: 'dshc-dialog-note' },
+                t('本次配置的模型参数：') + (cliModel.trim() || connection.model?.trim() || t('CLI 默认（未指定）')) +
+                ' · ' + t('请使用本机 CLI 的 /model 中显示的准确模型 ID；参数不等于服务端实际模型。')),
               connection?.agentId === 'antigravity' && renderCliEffort({
                 discovery, connection, model: cliModel, custom: modelIsCustom, effort, reset: effortNotice,
                 onChange: value => { setEffort(value); setEffortNotice(false) },
@@ -2512,9 +2524,9 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
                 h('p', { role: 'status', className: 'dshc-dialog-note' }, t('路径已更改，点击「刷新模型」读取新列表。')),
               h('label', null, t('默认任务时限'), h('select', { name: 'timeoutMinutes', defaultValue: editor.timeoutMinutes || 30 },
                 ...[30, 60, 120].map(n => option(n, n + t(' 分钟'))))),
-              ['codex', 'gemini', 'antigravity'].includes(agentId) && h(React.Fragment, null,
+              ['codex', 'gemini', 'antigravity', 'workbuddy'].includes(agentId) && h(React.Fragment, null,
                 h('label', null,
-                  t(agentId === 'gemini' ? 'Gemini 模型或思考别名（可选）' : agentId === 'antigravity' ? '模型（可选）' : 'Codex 模型（可选）'),
+                  t(agentId === 'gemini' ? 'Gemini 模型或思考别名（可选）' : agentId === 'antigravity' ? '模型（可选）' : agentId === 'workbuddy' ? 'WorkBuddy 模型（可选）' : 'Codex 模型（可选）'),
                   discoveryEnabled && discovery.models.length > 0
                     ? h(React.Fragment, null,
                       h('select', { name: 'model', value: modelSelectValue, onChange: e => updateModel(e.target.value) },
@@ -2526,7 +2538,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
                       }))
                     : h('input', {
                         name: 'model', value: model, onChange: e => setModel(e.target.value), maxLength: 160,
-                        placeholder: t(agentId === 'gemini' ? '留空使用默认；可填 pro / flash 或 customAliases 别名' : agentId === 'antigravity' ? '留空使用默认；如 gemini-4-neon、gemini-4-carbon' : '留空，使用 Codex 默认配置'),
+                        placeholder: t(agentId === 'gemini' ? '留空使用默认；可填 pro / flash 或 customAliases 别名' : agentId === 'antigravity' ? '留空使用默认；如 gemini-4-neon、gemini-4-carbon' : agentId === 'workbuddy' ? '留空，使用 WorkBuddy 默认配置' : '留空，使用 Codex 默认配置'),
                       }),
                   discoveryEnabled && h('button', {
                     type: 'button', className: 'dshc-text-btn', disabled: discovery.loading, onClick: () => discovery.refresh(),
@@ -2797,6 +2809,18 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
                     t('允许 CLI 自动返工'), h('span', { 'aria-hidden': true })),
                   h('small', null, limit <= 1 ? t('上限为 1 时只交首稿。提高上限后可单独授权。') : t('本群的 CLI Bot 返工时可能再次运行命令、修改文件。关闭后立即撤销授权。')))),
               h('small', null, t('审查模式从本群下一条消息起生效。'))),
+            room.members.some(bot => bot.kind === 'cli' && bot.agentId === 'workbuddy') &&
+              h('section', { className: 'dshc-settings-block' },
+                h('h3', null, t('WorkBuddy 本群编辑授权')),
+                h('small', null, t('默认不额外授权。打开后仅为选中的本群成员启动 acceptEdits；不会修改全局设置或跳过终端审批。仅支持未关联工作区的自动会话目录。此选项独立于 DSH 输入框权限。')),
+                ...room.members.filter(bot => bot.kind === 'cli' && bot.agentId === 'workbuddy').map(bot =>
+                  h('div', { className: 'dshc-review-permission', key: bot.id },
+                    h('button', { type: 'button', role: 'switch', name: 'workbuddyEdit', className: 'dshc-review-toggle',
+                      disabled: Boolean(room.workspaceId || room.members.some(member => member.working)),
+                      'aria-checked': bot.workbuddyEdit === true,
+                      onClick: () => update('workbuddy-edit', { id: bot.id, enabled: !bot.workbuddyEdit }) },
+                      botLabel(bot), h('span', { 'aria-hidden': true })),
+                    h('small', null, bot.workbuddyEdit ? t('已授权文件编辑（本群）') : t('未额外授权'))))),
             h('form', { className: 'dshc-profile-form', onSubmit: e => {
               e.preventDefault(); update('project', { workspaceId: new FormData(e.currentTarget).get('workspaceId') })
             } }, h('label', null, t('关联工作区'), h('select', { name: 'workspaceId', key: room.workspaceId, defaultValue: room.workspaceId },

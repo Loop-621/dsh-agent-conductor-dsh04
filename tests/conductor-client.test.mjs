@@ -1377,3 +1377,42 @@ test('discovery without known effort levels leaves manual overrides and choices 
   assert.equal(select('reasoningEffort').props.value, 'max')
   assert.equal(select('reasoningEffort').children.length, 6)
 })
+
+test('WorkBuddy editor authorization is an explicit per-member group settings switch', () => {
+  const room = { id: 'one', members: [{ id: 'writer', kind: 'cli', agentId: 'workbuddy', nickname: 'Writer', workbuddyEdit: false },
+    { id: 'other', kind: 'cli', agentId: 'codex', nickname: 'Other' }] }
+  const { settings, calls } = groupDetailsFixture(room)
+  const toggles = () => settings().all(node => node.props.name === 'workbuddyEdit')
+  assert.equal(toggles().length, 1)
+  assert.equal(toggles()[0].props['aria-checked'], false)
+  toggles()[0].props.onClick()
+  assert.deepEqual(calls.at(-1), ['workbuddy-edit', { roomId: 'one', id: 'writer', enabled: true }])
+  room.members[0].workbuddyEdit = true
+  assert.equal(toggles()[0].props['aria-checked'], true)
+  toggles()[0].props.onClick()
+  assert.deepEqual(calls.at(-1), ['workbuddy-edit', { roomId: 'one', id: 'writer', enabled: false }])
+  room.workspaceId = 'project'
+  assert.equal(toggles()[0].props.disabled, true)
+})
+
+test('Codex and WorkBuddy bot model fields show the inherited request and allow explicit overrides', async () => {
+  for (const agent of ['codex', 'workbuddy']) {
+    const data = {
+      bots: [{ id: 'bot', nickname: 'ModelUser', kind: 'cli', connectionId: 'conn', modelName: agent }],
+      connections: [{ id: 'conn', name: agent, agentId: agent, model: 'inherited-model' }],
+      cliAgents: [{ id: agent, name: agent, bin: agent, modelsDiscovery: false }],
+    }
+    const { dock, render } = commanderFixture({ data })
+    dock().button('Bot').props.onClick()
+    dock().button('编辑 ModelUser-' + agent).props.onClick()
+    const element = dock().find(node => node.type?.name === 'BotForm')
+    const saved = []
+    const form = render({ ...element, props: { ...element.props, run: async (_, fields) => { saved.push(fields) } } })
+    const input = () => form().find(node => node.type === 'input' && node.props.name === 'cliModel')
+    assert.equal(input().props.value, '')
+    assert.ok(form().find(node => node.type === 'p' && node.children.join('').includes('inherited-model')))
+    input().props.onChange({ target: { value: 'explicit-model' } })
+    await form().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} })
+    assert.equal(saved.at(-1).cliModel, 'explicit-model')
+  }
+})

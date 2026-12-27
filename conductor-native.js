@@ -10,6 +10,13 @@ import { DEFAULT_MAX_ATTEMPTS, MAX_DELEGATE_CALLS, MAX_TASKS_PER_ROUND, TASK_REP
 export { displayName, recipients } from './conductor-recipients.js'
 
 const clean = (value, limit = 120) => String(value ?? '').trim().slice(0, limit)
+function cliModelId(agentId, value) {
+  const model = clean(value, 160)
+  if (agentId === 'workbuddy' && model && !/^[a-z0-9][a-z0-9._:/-]{0,159}$/i.test(model)) {
+    throw Error('WorkBuddy 模型须为 CLI 显示的模型 ID，不可包含命令参数')
+  }
+  return model
+}
 /** Reasoning effort levels accepted by the native Antigravity CLI (agy --effort). */
 const CLI_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
 
@@ -165,7 +172,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
   const cliKey = (room, botId) => room.id + '/' + botId
   function visibleBot({ image, ...bot }) {
     const connection = bot.kind === 'cli' ? connectionOf(bot.connectionId) : undefined
-    return { ...bot, ...(connection ? { agentId: connection.agentId } : {}),
+    return { ...bot, ...(connection ? { agentId: connection.agentId, effectiveCliModel: bot.cliModel || connection.model || '' } : {}),
       logo: matchProviderId({ ...bot, name: bot.modelName, prefer: 'model' }),
       portrait: bot.kind === 'cli' ? null : modelPortrait(bot.model, bot.modelName),
       avatarUrl: image ? '/conductor/bot-avatar?id=' + encodeURIComponent(bot.id) + '&v=' + bot.imageVersion : undefined }
@@ -176,11 +183,23 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
     const [header, data] = image.split(',')
     return { mediaType: header.slice(5, -7), body: Buffer.from(data, 'base64') }
   }
+  // This grant is stored on the group member, not the reusable Bot or CLI
+  // connection. Only an explicitly authorized owner operation can set it.
+  function workbuddyEditGranted(room, member, connection) {
+    const grant = member.workbuddyEditGrant
+    return !room.direct && connection?.agentId === 'workbuddy' &&
+      Boolean(grant && grant.connectionId === connection.id &&
+        grant.executable === (connection.executable || '') && grant.cwd === room.workerCwd &&
+        isManagedRoomDirectory(file, room))
+  }
   function roster(room) {
     return room.members.map(member => {
       const bot = botOf(member.id)
       return { ...visibleBot(bot), name: displayName(bot), mention: selectedLabel(bot), role: member.role ?? bot.role,
-        working: pending.has(member.sessionId) || runningCli.has(cliKey(room, member.id)) }
+        working: pending.has(member.sessionId) || runningCli.has(cliKey(room, member.id)),
+        ...(bot.kind === 'cli' && connectionOf(bot.connectionId)?.agentId === 'workbuddy' ? {
+          workbuddyEdit: workbuddyEditGranted(room, member, connectionOf(bot.connectionId)),
+        } : {}) }
     })
   }
   function record(room, text) {
@@ -471,8 +490,13 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       const connection = {
         id: old?.id || randomUUID(), agentId: agent.id, name: clean(data.name, 60) || agent.name,
         executable, timeoutMinutes,
-        model: ['codex', 'gemini', 'antigravity'].includes(agent.id) ? clean(data.model, 160) : '',
+        model: ['codex', 'gemini', 'antigravity', 'workbuddy'].includes(agent.id) ? cliModelId(agent.id, data.model) : '',
         effort: agent.id === 'antigravity' && CLI_EFFORT_LEVELS.includes(data.effort) ? data.effort : '',
+      }
+      if (old && old.executable !== connection.executable) {
+        for (const room of state.rooms) for (const member of room.members) {
+          if (member.workbuddyEditGrant?.connectionId === old.id) delete member.workbuddyEditGrant
+        }
       }
       if (old) Object.assign(old, connection)
       else connections.push(connection)
@@ -568,7 +592,12 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
         ? data.reasoningEffort : undefined
       const reasoningEffort = kind === 'cli' ? cliEffort
         : model?.reasoning?.efforts?.some(e => e.id === data.reasoningEffort) ? data.reasoningEffort : undefined
-      const cliModel = kind === 'cli' && ['codex', 'gemini', 'antigravity'].includes(agent?.id) ? clean(data.cliModel, 160) : ''
+      const cliModel = kind === 'cli' && ['codex', 'gemini', 'antigravity', 'workbuddy'].includes(agent?.id) ? cliModelId(agent.id, data.cliModel) : ''
+      if (old && old.connectionId !== connection?.id) {
+        for (const room of state.rooms) for (const member of room.members) {
+          if (member.id === old.id) delete member.workbuddyEditGrant
+        }
+      }
       Object.assign(bot, { kind, nickname, provider: model?.provider, model: model?.id, modelName: model?.name || agent.name,
         connectionId: connection?.id, ...(cliModel ? { cliModel } : { cliModel: undefined }), reasoningEffort,
         role: clean(data.role, 200), preference: clean(data.preference, 2000), image,
@@ -628,9 +657,26 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
         if (member.sessionId) (room.previousSessions ??= []).push(member.sessionId)
         delete member.sessionId
         delete member.lastSeen
+        delete member.workbuddyEditGrant
       }
       room.workspaceId = workspaceId
       room.workerCwd = cwd
+    } else if (action === 'workbuddy-edit') {
+      const member = room.members.find(item => item.id === data.id)
+      const profile = member && botOf(member.id)
+      const connection = profile?.kind === 'cli' && connectionOf(profile.connectionId)
+      if (!member || connection?.agentId !== 'workbuddy') throw Error('仅支持 WorkBuddy 群成员')
+      if (typeof data.enabled !== 'boolean') throw Error('请选择有效的编辑授权状态')
+      if ([...active.keys()].some(key => key.startsWith(room.id + '/')) || runningCli.has(cliKey(room, member.id))) {
+        throw Error('本群正在执行任务，请结束本轮后再修改授权')
+      }
+      if (data.enabled) {
+        if (!isManagedRoomDirectory(file, room)) throw Error('编辑授权仅支持指挥官自动创建的独立会话目录')
+        // Bind to the exact connection and directory. Do not automatically
+        // transfer the grant to an external project or a different executable.
+        member.workbuddyEditGrant = { connectionId: connection.id, executable: connection.executable || '', cwd: room.workerCwd }
+      } else delete member.workbuddyEditGrant
+      record(room, displayName(profile) + (data.enabled ? '：已授权本群文件编辑' : '：已关闭本群文件编辑授权'))
     } else if (action === 'title') {
       const title = clean(data.title, 60)
       if (!title) throw Error('请输入群名')
@@ -807,8 +853,11 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       const effectiveConnection = await resolveEffectiveCliConnection(connection, profile, probe, signal)
       checkGrant()
       signal?.throwIfAborted()
+      const managedRoom = ['codex', 'workbuddy'].includes(connection.agentId) && isManagedRoomDirectory(file, room)
+      const workbuddyEdit = managedRoom && workbuddyEditGranted(room, member, connection) &&
+        botOf(member.id)?.connectionId === connection.id && effectiveConnection.executable === connection.executable
       const output = (await cli.run({ connection: effectiveConnection, cwd: room.workerCwd, task, signal,
-        managedRoom: connection.agentId === 'codex' && isManagedRoomDirectory(file, room) })).trim()
+        managedRoom, workbuddyEdit })).trim()
       return output || '（CLI 无文字输出）'
     } finally {
       runningCli.delete(key)

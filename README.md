@@ -1,4 +1,4 @@
-> **Unofficial DSH 0.4.0-rc.1 compatibility build (0.9.1-dsh04.2).** Install this build from this GitHub repository: in DSH open **Plugins → Add**, enter `https://github.com/Loop-621/dsh-agent-conductor-dsh04` (or run `dsh plugin --profile desktop add github:Loop-621/dsh-agent-conductor-dsh04`). Do not install the upstream npm name below for DSH 0.4.0-rc.1. See [Windows installation and test status](COMPATIBILITY-04.zh.md).
+> **Unofficial DSH 0.4.0-rc.1 compatibility build (0.9.1-dsh04.3).** Install this build from this GitHub repository: in DSH open **Plugins → Add**, enter `https://github.com/Loop-621/dsh-agent-conductor-dsh04` (or run `dsh plugin --profile desktop add github:Loop-621/dsh-agent-conductor-dsh04`). Do not install the upstream npm name or upstream GitHub URL below for DSH 0.4.0-rc.1. See [Windows installation and test status](COMPATIBILITY-04.zh.md).
 
 ![Commander for DeepSeek Harness — One group chat for your AI agents](docs/images/commander-en.webp)
 

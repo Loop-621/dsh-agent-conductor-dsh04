@@ -209,6 +209,10 @@ function buildArgv(agent, task, env = process.env) {
   } else if (agent.id === 'gemini') {
     const model = env?.CONDUCTOR_GEMINI_MODEL?.trim()
     if (model) argv.splice(1, 0, '-m', model) // gemini -m <model> -p <task>
+  } else if (agent.id === 'workbuddy') {
+    const model = env?.CONDUCTOR_WORKBUDDY_MODEL?.trim()
+    if (model && !/^[a-z0-9][a-z0-9._:/-]{0,159}$/i.test(model)) throw Error('无效的 WorkBuddy 模型 ID')
+    if (model) argv.splice(1, 0, '--model', model)
   } else if (agent.id === 'antigravity') {
     // Antigravity CLI (agy): optional model and reasoning effort go before -p.
     const model = env?.CONDUCTOR_AGY_MODEL?.trim()
@@ -909,9 +913,9 @@ export function apply(ctx) {
         const agent = AGENTS.find(entry => entry.id === connection.agentId)
         return probeAgentAvailability({ ...agent, argv: [connection.executable || agent.argv[0]] }, ctx.get('subprocess'))
       },
-      run({ connection, cwd, task, signal, managedRoom }) {
+      run({ connection, cwd, task, signal, managedRoom, workbuddyEdit }) {
         if (!cwd) throw Error('无法确定 CLI Bot 的会话工作目录')
-        return tool.execute({ agent: connection.agentId, task, timeoutMinutes: connection.timeoutMinutes }, { signal }, { connection, cwd, managedRoom })
+        return tool.execute({ agent: connection.agentId, task, timeoutMinutes: connection.timeoutMinutes }, { signal }, { connection, cwd, managedRoom, workbuddyEdit })
       },
     },
     projectWorkspace: id => resolveProjectWorkspace04(ctx.get('workspaceRegistry'), id),
@@ -970,7 +974,7 @@ export function apply(ctx) {
       kind: args?.dryRun === true ? 'read' : 'execute',
       rawInput: args,
     }),
-    async execute(args, exec, { connection, cwd: workingDirectory, managedRoom = false } = {}) {
+    async execute(args, exec, { connection, cwd: workingDirectory, managedRoom = false, workbuddyEdit = false } = {}) {
       if (typeof args?.task !== 'string' || args.task.trim() === '') {
         throw new Error('conductor_dispatch 需要非空 "task"。')
       }
@@ -984,6 +988,7 @@ export function apply(ctx) {
       }
       let argv = buildArgv(agent, args.task, connection ? {
         CONDUCTOR_CODEX_MODEL: connection.model,
+        CONDUCTOR_WORKBUDDY_MODEL: connection.model,
         CONDUCTOR_GEMINI_MODEL: connection.model,
         CONDUCTOR_AGY_MODEL: connection.model,
         CONDUCTOR_AGY_EFFORT: connection.effort,
@@ -993,6 +998,12 @@ export function apply(ctx) {
       // Keep Codex's existing sandbox, approval, model and authentication.
       if (connection && agent.id === 'codex' && managedRoom === true) {
         argv.splice(2, 0, '--skip-git-repo-check')
+      }
+      if (connection?.agentId === 'workbuddy' && agent.id === 'workbuddy' &&
+          managedRoom === true && workbuddyEdit === true) {
+        // Use only the file-edit mode tested by the user; never add -y or
+        // modify the CLI settings, sandbox, shell approval or credentials.
+        argv.splice(argv.length - 1, 0, '--permission-mode', 'acceptEdits')
       }
       if (connection?.executable) argv[0] = connection.executable
       // Enabling a Bot in chat does not grant Copilot unattended tool approval.
@@ -1162,7 +1173,24 @@ export function apply(ctx) {
         clearTimeout(timer)
         if (onAbort) exec.signal?.removeEventListener?.('abort', onAbort)
       }
-      return clipOutput(out, tail, total)
+      const result = clipOutput(out, tail, total)
+      if (connection && ['codex', 'workbuddy'].includes(agent.id)) {
+        const requested = connection.model?.trim() || 'CLI 默认（未传入模型参数）'
+        // Codex's text-mode startup header sometimes includes its selected
+        // model on stderr. Never infer a model from assistant prose.
+        const startup = errHead.split(/\r?\n/).slice(0, 20)
+        const banner = startup.findIndex(line => /^OpenAI Codex\b/.test(line.trim()))
+        const stop = startup.findIndex((line, idx) => idx > banner && /^(user|assistant|codex)$/i.test(line.trim()))
+        const modelLine = banner >= 0 && agent.id === 'codex'
+          ? startup.slice(banner + 1, stop > banner ? stop : undefined).find(line => /^model:\s*[a-z0-9][a-z0-9._:/-]{0,159}\s*$/i.test(line.trim()))
+          : undefined
+        const reported = modelLine?.trim().slice(6).trim()
+        return ['本次 CLI 调用模型参数：' + requested,
+          'CLI 启动报告模型：' + (reported || '未取得（不是模型自报）'),
+          ...(agent.id === 'workbuddy' ? ['本次编辑授权：' + (managedRoom && workbuddyEdit ? 'acceptEdits' : '未额外授权')] : []),
+          result].join('\n\n')
+      }
+      return result
     },
   }
 

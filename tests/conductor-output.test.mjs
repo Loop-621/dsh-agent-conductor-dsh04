@@ -369,3 +369,35 @@ test('bundle: only the native managed room opt-in adds the Codex repository flag
   await tool.execute(args, EXEC)
   assert.equal(state.subprocess.spec.argv.includes('--skip-git-repo-check'), false)
 })
+
+test('bundle: WorkBuddy model and editing grant are independent and scoped to a managed native room', async () => {
+  const { state, tool } = loadIndexTool()
+  state.subprocess = fakeSubprocess(['done'])
+  const connection = { agentId: 'workbuddy', executable: '/test/codebuddy', model: 'hy4' }
+  const args = { agent: 'workbuddy', task: 'hello' }
+  const result = await tool.execute(args, EXEC, { connection, cwd: '/test/room', managedRoom: true, workbuddyEdit: true })
+  assert.deepEqual(state.subprocess.spec.argv, ['/test/codebuddy', '--model', 'hy4', '-p', '--permission-mode', 'acceptEdits', 'hello'])
+  assert.match(result, /模型参数：hy4/)
+  assert.match(result, /启动报告模型：未取得/)
+  assert.match(result, /编辑授权：acceptEdits/)
+  for (const flags of [{ managedRoom: true }, { workbuddyEdit: true }, {}]) {
+    await tool.execute(args, EXEC, { connection, cwd: '/test/room', ...flags })
+    assert.deepEqual(state.subprocess.spec.argv, ['/test/codebuddy', '--model', 'hy4', '-p', 'hello'])
+  }
+  await tool.execute({ agent: 'claude-code', task: 'hello' }, EXEC, { connection, managedRoom: true, workbuddyEdit: true })
+  assert.equal(state.subprocess.spec.argv.includes('acceptEdits'), false)
+  await assert.rejects(tool.execute(args, EXEC, { connection: { ...connection, model: '--dangerously-skip-permissions' } }), /模型 ID/)
+})
+
+test('bundle: Codex model metadata distinguishes explicit request and launch header from model self-report', async () => {
+  const { state, tool } = loadIndexTool()
+  state.subprocess = fakeSubprocess(['I am another model'], { stderr: 'Reading additional input from stdin.\nOpenAI Codex v0.180.0\n--------\nworkdir: C:\\test\nmodel: example-runtime-model\nprovider: openai\n--------\nuser\nhello\n' })
+  const args = { agent: 'codex', task: 'hello' }
+  const result = await tool.execute(args, EXEC, { connection: { model: 'example-request' } })
+  assert.match(result, /模型参数：example-request/)
+  assert.match(result, /启动报告模型：example-runtime-model/)
+  state.subprocess = fakeSubprocess(['model: fake-model'])
+  const unknown = await tool.execute(args, EXEC, { connection: { model: '' } })
+  assert.match(unknown, /CLI 默认（未传入模型参数）/)
+  assert.match(unknown, /启动报告模型：未取得/)
+})
