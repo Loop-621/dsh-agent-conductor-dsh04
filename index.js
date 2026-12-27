@@ -909,9 +909,9 @@ export function apply(ctx) {
         const agent = AGENTS.find(entry => entry.id === connection.agentId)
         return probeAgentAvailability({ ...agent, argv: [connection.executable || agent.argv[0]] }, ctx.get('subprocess'))
       },
-      run({ connection, cwd, task, signal }) {
+      run({ connection, cwd, task, signal, managedRoom }) {
         if (!cwd) throw Error('无法确定 CLI Bot 的会话工作目录')
-        return tool.execute({ agent: connection.agentId, task, timeoutMinutes: connection.timeoutMinutes }, { signal }, { connection, cwd })
+        return tool.execute({ agent: connection.agentId, task, timeoutMinutes: connection.timeoutMinutes }, { signal }, { connection, cwd, managedRoom })
       },
     },
     projectWorkspace: id => resolveProjectWorkspace04(ctx.get('workspaceRegistry'), id),
@@ -970,7 +970,7 @@ export function apply(ctx) {
       kind: args?.dryRun === true ? 'read' : 'execute',
       rawInput: args,
     }),
-    async execute(args, exec, { connection, cwd: workingDirectory } = {}) {
+    async execute(args, exec, { connection, cwd: workingDirectory, managedRoom = false } = {}) {
       if (typeof args?.task !== 'string' || args.task.trim() === '') {
         throw new Error('conductor_dispatch 需要非空 "task"。')
       }
@@ -988,6 +988,12 @@ export function apply(ctx) {
         CONDUCTOR_AGY_MODEL: connection.model,
         CONDUCTOR_AGY_EFFORT: connection.effort,
       } : undefined)
+      // Codex exec rejects non-Git directories by default. The native room
+      // relay alone can authorize this flag for its own session directory.
+      // Keep Codex's existing sandbox, approval, model and authentication.
+      if (connection && agent.id === 'codex' && managedRoom === true) {
+        argv.splice(2, 0, '--skip-git-repo-check')
+      }
       if (connection?.executable) argv[0] = connection.executable
       // Enabling a Bot in chat does not grant Copilot unattended tool approval.
       if (connection && agent.id === 'copilot') argv = argv.slice(0, -1)

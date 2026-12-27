@@ -1042,3 +1042,24 @@ test('probeCliModels deduplicates concurrent dispatches, negatively caches offli
   assert.equal(recoveredRun.includes('--effort'), false)
   assert.equal(recoveredRun[recoveredRun.indexOf('--model') + 1], 'gemini-4-carbon')
 })
+
+test('native: Codex private chat marks only its own generated session folder for the repository check exemption', async t => {
+  const seen = []
+  const { native, dir } = createHarness(t, { onCli: req => { seen.push(req); return 'ok' } })
+  const { connection } = await native.command('cli-save', { agentId: 'codex', name: 'Codex' })
+  const { bot } = await native.command('bot', { kind: 'cli', connectionId: connection.id, nickname: 'Codex Test' })
+  const { sessionId } = await native.command('direct', { id: bot.id })
+  await sendGroupMessage(native, sessionId, '只读测试', 'codex-managed')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].managedRoom, true)
+  assert.equal(seen[0].cwd, join(dir, 'conductor-room-work', sessionId))
+  // A junction/symlink must not silently gain the repository-check exemption.
+  const { symlinkSync, mkdirSync } = await import('node:fs')
+  const external = join(dir, 'external')
+  mkdirSync(external)
+  rmSync(seen[0].cwd, { recursive: true })
+  symlinkSync(external, seen[0].cwd, 'junction')
+  await sendGroupMessage(native, sessionId, '再次只读测试', 'codex-linked')
+  assert.equal(seen.length, 2)
+  assert.equal(seen[1].managedRoom, false)
+})

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { matchProviderId } from './vendor/ds-bot/provider-logo-data.js'
 import { modelPortrait, MODEL_PORTRAITS } from './conductor-portraits.js'
 import { nameProblem } from './vendor/ds-bot/mentions.js'
@@ -106,6 +106,23 @@ function openDatabase(file) {
 const DELIVERY_IDLE_MS = 5 * 60_000
 const DELIVERY_MAX_MS = 120 * 60_000
 const span = ms => ms >= 60_000 ? Math.round(ms / 60_000) + ' 分钟' : Math.round(ms / 1000) + ' 秒'
+
+// Only native, automatically created session folders may opt out of Codex's
+// Git-repository prerequisite. Do not extend this to linked projects, arbitrary
+// dispatch paths, or symlinked session directories.
+function isManagedRoomDirectory(file, room) {
+  if (room.workspaceId || typeof room.workerCwd !== 'string') return false
+  const root = resolve(dirname(file), 'conductor-room-work')
+  const cwd = resolve(room.workerCwd)
+  const name = basename(cwd)
+  if (!/^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(name)) return false
+  if (dirname(cwd) !== root) return false
+  try {
+    return lstatSync(cwd).isDirectory() && realpathSync(cwd) === join(realpathSync(root), name)
+  } catch {
+    return false
+  }
+}
 
 export function createNativeGroups({ file, controller, catalog, legacy, modelInfo, projectWorkspace, teamWorkspace, cli, delivery = {} }) {
   const { state, save } = openDatabase(file)
@@ -790,7 +807,8 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       const effectiveConnection = await resolveEffectiveCliConnection(connection, profile, probe, signal)
       checkGrant()
       signal?.throwIfAborted()
-      const output = (await cli.run({ connection: effectiveConnection, cwd: room.workerCwd, task, signal })).trim()
+      const output = (await cli.run({ connection: effectiveConnection, cwd: room.workerCwd, task, signal,
+        managedRoom: connection.agentId === 'codex' && isManagedRoomDirectory(file, room) })).trim()
       return output || '（CLI 无文字输出）'
     } finally {
       runningCli.delete(key)

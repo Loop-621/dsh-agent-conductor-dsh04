@@ -353,3 +353,19 @@ for (const [label, loader] of LOADERS) {
     assert.ok(output.endsWith(payload.slice(-(TAIL_CHARS - 1))), 'tail after the dropped half is kept')
   })
 }
+
+test('bundle: only the native managed room opt-in adds the Codex repository flag, preserving model and executable', async () => {
+  const { state, tool } = loadIndexTool()
+  state.subprocess = fakeSubprocess(['done'])
+  const connection = { executable: '/test/codex', model: 'test-model' }
+  const args = { agent: 'codex', task: 'hello' }
+  await tool.execute(args, EXEC, { connection, cwd: '/test/room', managedRoom: true })
+  assert.deepEqual(state.subprocess.spec.argv, ['/test/codex', 'exec', '--skip-git-repo-check', '-m', 'test-model', 'hello'])
+  assert.equal(state.subprocess.spec.cwd, '/test/room')
+  await tool.execute(args, EXEC, { connection, cwd: '/test/project' })
+  assert.deepEqual(state.subprocess.spec.argv, ['/test/codex', 'exec', '-m', 'test-model', 'hello'])
+  await tool.execute({ agent: 'claude-code', task: 'hello' }, EXEC, { connection, managedRoom: true })
+  assert.equal(state.subprocess.spec.argv.includes('--skip-git-repo-check'), false)
+  await tool.execute(args, EXEC)
+  assert.equal(state.subprocess.spec.argv.includes('--skip-git-repo-check'), false)
+})

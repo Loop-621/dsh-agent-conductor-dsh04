@@ -1,6 +1,6 @@
 # 大肥鱼指挥官 — DSH 0.4.0-rc.1 非官方兼容测试版
 
-版本：0.9.1-dsh04.1
+版本：0.9.1-dsh04.2
 
 本地二次开发包，基于 MJorgin/dsh-agent-conductor 原版 0.9.0（MIT）。
 保留原版权、包名、界面、13 个 CLI 类型和用户数据位置；没有发布到 npm 或冒充官方维护版本。
@@ -16,17 +16,17 @@
 
 ## Windows 安装
 
-1. 将 `dsh-agent-conductor-0.9.1-dsh04.1.tgz` 保存到固定目录，例如 `D:\AI\DSH-plugins\`。不要解压安装包，不要移动或删除该存档（本地安装依赖可能使用其绝对路径）。
+1. 将 `dsh-agent-conductor-0.9.1-dsh04.2.tgz` 保存到固定目录，例如 `D:\AI\DSH-plugins\`。不要解压安装包，不要移动或删除该存档（本地安装依赖可能使用其绝对路径）。
 2. 关闭运行中的任务，并备份 DSH 配置、会话与工作区数据。已经卸载旧版的用户无需再次卸载。若插件列表中实际仍有同名已安装包，确认需要替换并备份后先从 UI 卸载。
 3. 打开 DSH 0.4.0-rc.1 → 插件 → 已安装 → 添加插件。输入下载文件的实际完整绝对路径，例如：
-   `D:\AI\DSH-plugins\dsh-agent-conductor-0.9.1-dsh04.1.tgz`
+   `D:\AI\DSH-plugins\dsh-agent-conductor-0.9.1-dsh04.2.tgz`
    若界面有本地文件安装入口，则选择该文件。核对包名、版本和本地来源后安装并启用。
 4. 完全退出并重启 DSH。打开“指挥官”，先创建测试群/CLI 连接。
 5. 如果 UI 未接受本地路径，可用已安装的目标版本 dsh 命令进行安装（先确认 `dsh --version`，实际 profile 按桌面版本配置；不要误装到 Web 的 profile）：
 
    ```powershell
    dsh --version
-   dsh plugin --profile desktop add "D:\AI\DSH-plugins\dsh-agent-conductor-0.9.1-dsh04.1.tgz"
+   dsh plugin --profile desktop add "D:\AI\DSH-plugins\dsh-agent-conductor-0.9.1-dsh04.2.tgz"
    ```
 
    如果没有 dsh 命令或界面报错，请提供报错或诊断日志再排查，不需要改用 API Key。不要使用跳过版本检查的参数。
@@ -39,7 +39,16 @@
 - 新版工具注册不再接受旧式 `register(tool, {when})` 第二参数。通过动态 ToolRegistry inclusion 实现按 Agent 的可见性，有执行时权限复核。主管委派/审核、分段审校等功能不会因第二参数被忽略而全局开放。
 - 不修改或读取外部软件登录凭据，不跳过权限审批，不增加任何计费调用，不引入新的网络服务。
 
-## 实际验证
+## 04.2 修复 Codex 私聊和无关联项目的群聊
+- 原因：Codex 0.180.0 在指挥官自动创建的非 Git 仓库会话目录中执行 `codex exec` 时要求 Git 仓库检查。
+- 自动生成的 `conductor-room-work/session-UUID` 实体目录内，Codex CLI Bot 调用增加 `--skip-git-repo-check`。符号链接/目录联接、其他路径、显式关联工作区以及普通派遣工具不自动使用该参数。
+- 保留原有 stdin 关闭处理、模型选择、登录配置、Bot 数据、任务时限和原有 Codex 权限配置；不使用绕过沙箱或审批的参数。
+- 本次 JavaScript 全套 204/204 通过（含 2 个新增回归测试），Python 24/24 通过。新增测试覆盖参数、工作目录、其他 CLI/常规派遣不受影响以及目录联接拒绝。
+- OpenCode 免费额度耗尽由服务端决定，本次不增加付费来源、不自动切换模型。
+- 升级前备份 `%USERPROFILE%\.dsh`（若设置 DSH_HOME 则备份实际目录）。同包名和原数据目录不变。优先在插件界面直接升级/本地覆盖；若不支持，请先确认备份，再按下方原安装方式替换。不要删除用户数据或重建 Bot。
+- 尚未在用户 Windows 上执行真实推理；安装后重新发送原失败的 Codex 私聊测试。
+
+## 04.1 历史验证（兼容版本）
 
 - 原版 JavaScript：200/200 通过。
 - 修改后 JavaScript：202/202 通过（含新增 2 个兼容回归测试）。
