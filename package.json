@@ -1,0 +1,72 @@
+{
+  "name": "dsh-agent-conductor",
+  "version": "0.9.1-dsh04.1",
+  "description": "Commander for DeepSeek Harness: native group chats, reusable Bots and private conversations, with in-session dispatch to 13 external agent CLIs. (unofficial DSH 0.4.0-rc.1 compatibility build)",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "files": [
+    "index.js",
+    "conductor-native.js",
+    "conductor-review-loop.js",
+    "vendor/ds-bot",
+    "conductor-store.js",
+    "conductor-groups.js",
+    "conductor-lead.js",
+    "conductor-bots.js",
+    "conductor-portraits.js",
+    "conductor-recipients.js",
+    "conductor-bridge.js",
+    "conductor-dynamic.js",
+    "client.js",
+    "assets",
+    "cordis.patch.yml",
+    "skills",
+    "README.md",
+    "docs",
+    "LICENSE",
+    "conductor-compat04.js",
+    "COMPATIBILITY-04.zh.md"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MJorgin/dsh-agent-conductor.git"
+  },
+  "homepage": "https://github.com/MJorgin/dsh-agent-conductor#readme",
+  "bugs": {
+    "url": "https://github.com/MJorgin/dsh-agent-conductor/issues"
+  },
+  "engines": {
+    "node": ">=22.19.0",
+    "dsh": "0.4.0-rc.1"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "agent",
+    "codex",
+    "claude-code",
+    "multica",
+    "conductor",
+    "dispatch",
+    "panel",
+    "desktop",
+    "commander"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}

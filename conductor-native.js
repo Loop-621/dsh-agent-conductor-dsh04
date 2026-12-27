@@ -1,0 +1,1292 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join } from 'node:path'
+import { matchProviderId } from './vendor/ds-bot/provider-logo-data.js'
+import { modelPortrait, MODEL_PORTRAITS } from './conductor-portraits.js'
+import { nameProblem } from './vendor/ds-bot/mentions.js'
+import { displayName, recipients, selectedLabel } from './conductor-recipients.js'
+import { DEFAULT_MAX_ATTEMPTS, MAX_DELEGATE_CALLS, MAX_TASKS_PER_ROUND, TASK_REPLY_STORAGE_LIMIT, buildReworkPrompt, createTaskRecord, formatReviewCard, normalizeMaxAttempts, readTaskOutput, recentWork, reviewModeOf, reviewSettings, serializeTaskResult } from './conductor-review-loop.js'
+
+export { displayName, recipients } from './conductor-recipients.js'
+
+const clean = (value, limit = 120) => String(value ?? '').trim().slice(0, limit)
+/** Reasoning effort levels accepted by the native Antigravity CLI (agy --effort). */
+const CLI_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise
+  signal.throwIfAborted()
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }))
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
+/**
+ * Merge a CLI connection's defaults with a Bot's overrides, then drop an
+ * inherited Antigravity effort when discovery confirms the final effective
+ * model does not support it. Unknown/offline models and explicit Bot overrides
+ * are never blocked or silently discarded.
+ */
+async function resolveEffectiveCliConnection(connection, profile, probeModels, signal) {
+  const botModel = typeof profile?.cliModel === 'string' ? profile.cliModel.trim() : ''
+  const botEffort = typeof profile?.reasoningEffort === 'string' ? profile.reasoningEffort.trim() : ''
+  const effectiveConnection = {
+    ...connection,
+    ...(botModel ? { model: botModel } : {}),
+    ...(botEffort ? { effort: botEffort } : {}),
+  }
+  const effectiveModel = typeof effectiveConnection.model === 'string' ? effectiveConnection.model.trim() : ''
+  const effectiveEffort = typeof effectiveConnection.effort === 'string' ? effectiveConnection.effort.trim() : ''
+  const effortInherited = !botEffort && effectiveEffort !== ''
+  if (
+    connection.agentId === 'antigravity' &&
+    effectiveModel !== '' &&
+    effortInherited &&
+    typeof probeModels === 'function'
+  ) {
+    signal?.throwIfAborted()
+    let discovery
+    try {
+      const probe = Promise.resolve().then(() => probeModels({
+        agentId: connection.agentId,
+        executable: connection.executable || '',
+        refresh: false,
+      }))
+      probe.catch(() => {})
+      discovery = await raceWithSignal(probe, signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      // Offline or failed discovery must never block dispatch or manual values.
+    }
+    signal?.throwIfAborted()
+    if (discovery?.ok === true && discovery.supported !== false && Array.isArray(discovery.models)) {
+      const key = effectiveModel.toLowerCase()
+      const entry = discovery.models.find(item => typeof item?.id === 'string' && item.id.trim().toLowerCase() === key)
+      const offered = Array.isArray(entry?.efforts)
+        ? entry.efforts
+          .map(level => typeof level === 'string' ? level.trim().toLowerCase() : '')
+          .filter(level => CLI_EFFORT_LEVELS.includes(level))
+        : []
+      if (offered.length > 0 && !offered.includes(effectiveEffort.toLowerCase())) {
+        effectiveConnection.effort = ''
+      }
+    }
+  }
+  return effectiveConnection
+}
+const REVIEW_LIMIT = 24_000
+function validateAvatar(value) {
+  const match = typeof value === 'string' && value.length < 150000 && /^data:image\/(webp|png);base64,([a-z0-9+/]+={0,2})$/i.exec(value)
+  if (!match) throw Error('头像需要为有效的 PNG 或 WebP')
+  const [, type, data] = match
+  const bytes = Buffer.from(data, 'base64')
+  const valid = type === 'webp'
+    ? bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP'
+    : bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+  if (!valid) throw Error('头像数据无效')
+  return value
+}
+
+function openDatabase(file) {
+  const state = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { bots: [], rooms: [], projects: {} }
+  function save() {
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = file + '.' + randomUUID()
+    writeFileSync(tmp, JSON.stringify(state), { flag: 'wx', mode: 0o600 })
+    renameSync(tmp, file)
+  }
+  return { state, save }
+}
+
+const DELIVERY_IDLE_MS = 5 * 60_000
+const DELIVERY_MAX_MS = 120 * 60_000
+const span = ms => ms >= 60_000 ? Math.round(ms / 60_000) + ' 分钟' : Math.round(ms / 1000) + ' 秒'
+
+export function createNativeGroups({ file, controller, catalog, legacy, modelInfo, projectWorkspace, teamWorkspace, cli, delivery = {} }) {
+  const { state, save } = openDatabase(file)
+  const directs = state.directs ??= []
+  const connections = state.cliConnections ??= []
+  const runningCli = new Set()
+  const openingDirect = new Map()
+  const migrating = new Set()
+  const creating = new Set()
+  const pending = new Map()
+  const groupQuestions = new Map()
+  const active = new Map()
+  const deliveryIdleMs = delivery.idleMs ?? DELIVERY_IDLE_MS
+  const deliveryMaxMs = delivery.maxMs ?? DELIVERY_MAX_MS
+  let creatingTeamWorkspace
+  let recovered = false
+  for (const room of [...state.rooms, ...directs]) for (const round of room.rounds) for (const target of round.targets) {
+    if (!target.reply && target.requestId && !target.error) {
+      target.error = '群聊上次中断，可从群详情重试'
+      recovered = true
+    }
+    // 失败过的投递不再复用上一次的 requestId：重试必须算一次新投递，否则成员会话里
+    // 上一轮的 turn/end 会在历史回放时被当成这一轮的结局，重试当场失败。
+    if (target.error && (target.requestId || target.contextId)) {
+      delete target.requestId
+      delete target.contextId
+      recovered = true
+    }
+    for (const task of target.tasks || []) if (task.status === 'running' || task.status === 'queued') {
+      task.status = 'interrupted'
+      recovered = true
+    }
+  }
+  if (recovered) save()
+  const groupOf = id => state.rooms.find(room => room.id === id)
+  const conversationOf = id => groupOf(id) || directs.find(room => room.id === id)
+  const botOf = id => state.bots.find(bot => bot.id === id)
+  const connectionOf = id => connections.find(connection => connection.id === id)
+  const cliAgent = id => cli?.agents.find(agent => agent.id === id)
+  const cliKey = (room, botId) => room.id + '/' + botId
+  function visibleBot({ image, ...bot }) {
+    const connection = bot.kind === 'cli' ? connectionOf(bot.connectionId) : undefined
+    return { ...bot, ...(connection ? { agentId: connection.agentId } : {}),
+      logo: matchProviderId({ ...bot, name: bot.modelName, prefer: 'model' }),
+      portrait: bot.kind === 'cli' ? null : modelPortrait(bot.model, bot.modelName),
+      avatarUrl: image ? '/conductor/bot-avatar?id=' + encodeURIComponent(bot.id) + '&v=' + bot.imageVersion : undefined }
+  }
+  function avatar(id) {
+    const image = botOf(id)?.image
+    if (!image) return null
+    const [header, data] = image.split(',')
+    return { mediaType: header.slice(5, -7), body: Buffer.from(data, 'base64') }
+  }
+  function roster(room) {
+    return room.members.map(member => {
+      const bot = botOf(member.id)
+      return { ...visibleBot(bot), name: displayName(bot), mention: selectedLabel(bot), role: member.role ?? bot.role,
+        working: pending.has(member.sessionId) || runningCli.has(cliKey(room, member.id)) }
+    })
+  }
+  function record(room, text) {
+    room.activity = [...(room.activity || []), { id: randomUUID(), at: Date.now(), text }].slice(-30)
+  }
+
+  // Keep the dock, the delivery drawer and the retry command on the same round.
+  function retryableRound(room) {
+    return room.rounds.findLast(round => round.targets.some(target =>
+      target.error && room.members.some(member => member.id === target.id)))
+  }
+
+  function attention(room) {
+    for (const question of groupQuestions.values()) if (question.roomId === room.id) return 'question'
+    if (retryableRound(room)) return 'delivery'
+    if (room.suggestions?.length) return 'preference'
+  }
+
+  // A grant belongs to a specific opt-in. Revoking it also invalidates queued
+  // rework and retries, even after the user switches the feature back on.
+  function configureReview(room, data) {
+    const settings = reviewSettings(room, data)
+    if (!settings.allowCliRework) delete room.cliReworkGrant
+    else if (!room.cliReworkGrant) room.cliReworkGrant = randomUUID()
+    Object.assign(room, settings)
+    delete room.autoReview
+  }
+
+  function reviewSnapshot(room) {
+    const { reviewMode, maxAttempts, allowCliRework } = reviewSettings(room)
+    return { reviewMode, reviewLimit: reviewMode === 'auto' ? maxAttempts : 1,
+      ...(allowCliRework && room.cliReworkGrant ? { cliReworkGrant: room.cliReworkGrant } : {}) }
+  }
+
+  function taskReviewStatus(task) {
+    if (task.autoReview && task.status === 'done' && task.reviewStatus === 'pending') {
+      for (const wait of pending.values()) {
+        if (!wait.finished && wait.coordination?.target.tasks?.includes(task)) return 'pending'
+      }
+      return 'unreviewed'
+    }
+    return task.reviewStatus || 'pending'
+  }
+
+  function acceptAssignment(room, taskId) {
+    for (const round of room.rounds) for (const target of round.targets) {
+      const tasks = target.tasks || []
+      const task = tasks.find(item => item.id === taskId)
+      if (!task) continue
+      if (latestSubmission(tasks, task) !== task || task.status !== 'done' || !task.autoReview) {
+        throw Error('仅可接受分工的最新已完成稿件')
+      }
+      if (task.acceptedByUser) return
+      if (!['suggested', 'cli_confirmation', 'escalated', 'unreviewed'].includes(taskReviewStatus(task))) {
+        throw Error('该分工当前无需确认')
+      }
+      task.reviewStatus = 'approved'
+      task.acceptedByUser = true
+      return
+    }
+    throw Error('找不到对应的分工任务')
+  }
+
+  function view(room, details = false) {
+    const base = { id: room.id, title: room.title, workspaceId: room.workspaceId, leadId: room.leadId, ...reviewSettings(room),
+      autoReview: reviewModeOf(room) !== 'summary', members: roster(room), rules: room.workspaceId ? state.projects[room.workspaceId] || '' : room.rules || '' }
+    if (!details) return base
+    const work = recentWork(room.rounds).map(task => {
+      const { id, memberId, name, goal, acceptanceCriteria, parentTaskId, attempt, maxAttempts, status,
+        reviewNote, fixInstructions, acceptedByUser, reply, originalReplyChars, error, startedAt, endedAt } = task
+      return { id, memberId, name, goal, acceptanceCriteria, parentTaskId, attempt: attempt || 1, maxAttempts: maxAttempts || DEFAULT_MAX_ATTEMPTS,
+        autoReview: task.autoReview === true, reviewMode: reviewModeOf(task), status, reviewStatus: taskReviewStatus(task),
+        reviewNote, fixInstructions, acceptedByUser, reply, originalReplyChars, error, startedAt, endedAt }
+    })
+    const failedRound = retryableRound(room)
+    return { ...base, work,
+      suggestions: room.suggestions || [], activity: room.activity || [],
+      failed: Boolean(failedRound),
+      deliveries: failedRound?.targets.filter(target => !target.error || room.members.some(member => member.id === target.id))
+        .map(({ id, name, reply, error, partial }) => ({ id, name, delivered: Boolean(reply), error, partial })),
+      archive: room.legacyId ? legacy?.getGroup(room.legacyId)?.group : undefined }
+  }
+
+  function reviewParagraph(room, id) {
+    for (const review of room.reviews || []) {
+      const paragraph = review.paragraphs.find(item => item.id === id)
+      if (paragraph) return paragraph
+    }
+    throw Error('这个群里找不到该段落')
+  }
+
+  function addReviewNote(paragraph, data, botId) {
+    if (data.revision !== paragraph.revision) throw Error('段落已修改，请先重新读取')
+    const text = clean(data.text, 2000)
+    const replacement = clean(data.replacement, 4000)
+    if (!text) throw Error('请填写批注')
+    if (paragraph.notes.length >= 24) throw Error('这个段落的批注已满')
+    const note = { id: randomUUID(), ...(botId && { botId }), text, replacement,
+      revision: paragraph.revision, at: Date.now(), replies: [] }
+    paragraph.notes.push(note)
+    return note
+  }
+
+  function reviewCommand(room, action, data) {
+    if (action === 'review-create') {
+      const text = typeof data.text === 'string' ? data.text.trim() : ''
+      if (!text || text.length > REVIEW_LIMIT) throw Error('请填写 1 至 24000 字的稿件正文')
+      const drafts = room.reviews ??= []
+      if (drafts.length >= 12) throw Error('本群最多保存 12 份审校稿件')
+      const sections = text.split(/\n[\t \r]*\n+/).map(part => part.trim())
+      if (sections.length > 60) throw Error('一份稿件最多包含 60 段')
+      const review = { id: randomUUID(), title: clean(data.title, 80) || '未命名稿件',
+        paragraphs: sections.map(section => ({ id: randomUUID(), text: section, revision: 0, notes: [] })) }
+      drafts.push(review)
+      save()
+      return { reviewId: review.id }
+    }
+    const paragraph = reviewParagraph(room, data.paragraphId)
+    if (action === 'review-note') addReviewNote(paragraph, data)
+    else {
+      const note = paragraph.notes.find(item => item.id === data.noteId)
+      if (!note) throw Error('找不到这条批注')
+      if (action === 'review-reply') {
+        const text = clean(data.text, 2000)
+        if (!text) throw Error('请填写回复')
+        if (note.replies.length >= 24) throw Error('这条批注的回复已满')
+        note.replies.push({ id: randomUUID(), text, at: Date.now() })
+      } else {
+        if (note.accepted) return { id: note.id }
+        if (!note.replacement || note.revision !== paragraph.revision) throw Error('改文缺失或段落已更新，请重新复核')
+        const total = room.reviews.find(review => review.paragraphs.includes(paragraph)).paragraphs
+          .reduce((sum, item) => sum + (item === paragraph ? note.replacement.length : item.text.length), 0)
+        if (total > REVIEW_LIMIT) throw Error('采纳后稿件将超过 24000 字')
+        paragraph.text = note.replacement
+        paragraph.revision += 1
+        note.accepted = true
+      }
+    }
+    save()
+    return { id: paragraph.id }
+  }
+
+  const reviewingRoom = sessionId => pending.has(sessionId)
+    ? state.rooms.find(item => item.members.some(member => member.sessionId === sessionId))
+    : undefined
+  function reviewTool(sessionId, data, write = false) {
+    const room = reviewingRoom(sessionId)
+    if (!room) throw Error('审校工具仅供群成员在本群执行时使用')
+    const paragraph = reviewParagraph(room, data.paragraphId)
+    if (!write) return JSON.stringify({ text: paragraph.text, revision: paragraph.revision })
+    const member = room.members.find(item => item.sessionId === sessionId)
+    addReviewNote(paragraph, data, member.id)
+    save()
+    return '批注已保存至本群对应段落，由用户决定是否采纳。'
+  }
+
+  async function askGroupQuestion(request, next) {
+    const wait = pending.get(request.agent?.id)
+    if (!wait?.group || wait.finished || request.questions.some(question => question.intent)) return next()
+    const signal = request.signal ? AbortSignal.any([wait.group.signal, request.signal]) : wait.group.signal
+    signal.throwIfAborted()
+    const id = randomUUID()
+    const entry = { id, roomId: wait.group.roomId, botName: wait.group.botName, questions: request.questions }
+    const answer = Promise.withResolvers()
+    const abort = () => answer.reject(signal.reason)
+    groupQuestions.set(id, { ...entry, resolve: answer.resolve })
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      return await answer.promise
+    } finally {
+      signal.removeEventListener('abort', abort)
+      groupQuestions.delete(id)
+    }
+  }
+
+  function answerGroupQuestion(room, data) {
+    const entry = groupQuestions.get(data.questionId)
+    if (!entry || entry.roomId !== room.id) throw Error('这条提问已结束或不属于本群')
+    const given = Array.isArray(data.answers) ? data.answers : []
+    const answers = entry.questions.map(question => {
+      const item = given.find(value => value?.id === question.id)
+      const selected = Array.isArray(item?.selected) ? [...new Set(item.selected)] : []
+      if (selected.some(label => !question.options?.some(option => option.label === label)) ||
+          (!question.multiSelect && selected.length > 1)) throw Error('请选择有效选项')
+      const custom = typeof item?.custom === 'string' ? clean(item.custom, 4000) : ''
+      if ((!custom && !selected.length) || (custom && selected.length && !question.multiSelect)) throw Error('请回答每一个问题')
+      return { id: question.id, selected, ...(custom ? { custom } : {}) }
+    })
+    groupQuestions.delete(entry.id)
+    entry.resolve({ answers })
+    return {}
+  }
+
+  async function teamWorkspaceId() {
+    if (!teamWorkspace) return null
+    if (!creatingTeamWorkspace) {
+      const folder = join(dirname(file), 'conductor-team')
+      mkdirSync(folder, { recursive: true })
+      creatingTeamWorkspace = teamWorkspace(folder).finally(() => { creatingTeamWorkspace = undefined })
+    }
+    return creatingTeamWorkspace
+  }
+  async function importProfiles(group) {
+    const available = (await catalog()).models
+    const result = []
+    for (const member of group.members.filter(m => m.kind === 'native')) {
+      const legacyKey = group.id + '/' + member.id
+      let profile = state.bots.find(b => b.legacyKey === legacyKey)
+      if (!profile) {
+        const resolved = member.sessionId ? await controller().resolveAgent(member.sessionId) : null
+        const current = resolved?.agent?.model.current()
+        const model = available.find(m => m.id === current?.model && m.provider === current.provider)
+        profile = { id: randomUUID(), legacyKey, nickname: member.name, role: member.role, preference: '',
+          provider: current?.provider || '', model: current?.model || member.model,
+          modelName: model?.name || current?.model || member.model || '待选模型', avatar: member.avatarChosen ? member.avatarIndex : null }
+        state.bots.push(profile)
+      }
+      result.push(profile.id)
+    }
+    save()
+    return result
+  }
+
+  async function createConversation({ title, lead, memberIds, workspace, workspaceId = '', legacyId, direct = false, settings = {} }) {
+    const review = {}
+    if (!direct) configureReview(review, settings)
+    if (!direct && lead.kind === 'cli') throw Error('请选择模型 Bot 担任主管')
+    const { models, current } = await catalog()
+    const model = lead.kind === 'cli'
+      ? models.find(m => m.provider === current?.provider && m.id === current?.model) || models[0]
+      : models.find(m => m.provider === lead.provider && m.id === lead.model)
+    if (!model) throw Error(lead.kind === 'cli' ? '打开 CLI 私聊前，请在 DSH 中配置一个可用的模型连接' : '请先为 Bot 绑定可用模型')
+    let composerModel = { provider: model.provider, model: model.id }
+    if (modelInfo && (await modelInfo(composerModel))?.inputModalities?.includes('image') === false) {
+      for (const model of models) {
+        const candidate = { provider: model.provider, model: model.id }
+        if ((await modelInfo(candidate))?.inputModalities?.includes('image')) {
+          composerModel = candidate
+          break
+        }
+      }
+    }
+    const requestedId = 'session-' + randomUUID()
+    const cwd = workspace?.path || join(dirname(file), 'conductor-room-work', requestedId)
+    if (!workspace) mkdirSync(cwd, { recursive: true })
+    const backingWorkspace = await teamWorkspaceId()
+    const host = controller()
+    const { sessionId } = await host.create({ sessionId: requestedId, ...(backingWorkspace ? { workspaceId: backingWorkspace } : { cwd }) })
+    const resolved = await host.resolveAgent(sessionId)
+    if (!resolved.agent) throw Error('会话无法打开')
+    resolved.agent.model.select(composerModel)
+    await host.rename({ sessionId, title })
+    const created = { id: sessionId, title, workspaceId, workerCwd: cwd, teamWorkspaceId: backingWorkspace, leadId: lead.id, updatedAt: Date.now(),
+      ...review,
+      members: memberIds.map(id => ({ id })), rounds: [], ...(legacyId ? { legacyId } : {}), ...(direct ? { direct: true } : {}) }
+    if (!direct) record(created, legacyId ? '由旧群升级' : '群聊已创建')
+    const collection = direct ? directs : state.rooms
+    collection.push(created)
+    save()
+    return created
+  }
+
+  async function openDirect(id) {
+    const bot = botOf(id)
+    if (!bot) throw Error('Bot 不存在')
+    let conversation = directs.find(room => room.leadId === id)
+    if (!conversation) {
+      if (!openingDirect.has(id)) {
+        openingDirect.set(id, createConversation({ title: displayName(bot), lead: bot, memberIds: [id], direct: true })
+          .finally(() => openingDirect.delete(id)))
+      }
+      conversation = await openingDirect.get(id)
+    }
+    return { sessionId: conversation.id }
+  }
+
+  async function command(action, data = {}) {
+    const room = groupOf(data.roomId)
+    if (action === 'cli-save') {
+      const old = connectionOf(data.id)
+      if (data.id && !old) throw Error('CLI 连接不存在')
+      const agent = cliAgent(data.agentId)
+      if (!agent || (old && old.agentId !== agent.id)) throw Error('请选择有效的 CLI')
+      const executable = clean(data.executable, 4096)
+      if (executable && (!isAbsolute(executable) || executable.includes('\0'))) throw Error('可执行文件必须使用绝对路径')
+      const timeoutMinutes = data.timeoutMinutes ?? 30
+      if (!cli.timeouts.includes(timeoutMinutes)) throw Error('任务时限须为 30、60 或 120 分钟')
+      const connection = {
+        id: old?.id || randomUUID(), agentId: agent.id, name: clean(data.name, 60) || agent.name,
+        executable, timeoutMinutes,
+        model: ['codex', 'gemini', 'antigravity'].includes(agent.id) ? clean(data.model, 160) : '',
+        effort: agent.id === 'antigravity' && CLI_EFFORT_LEVELS.includes(data.effort) ? data.effort : '',
+      }
+      if (old) Object.assign(old, connection)
+      else connections.push(connection)
+      save()
+      return { connection }
+    }
+    if (action === 'cli-check') {
+      const connection = connectionOf(data.id)
+      if (!connection || !cliAgent(connection.agentId)) throw Error('CLI 连接不存在')
+      return { availability: await cli.check(connection) }
+    }
+    if (action === 'cli-models') {
+      let agent
+      let executable = ''
+      if (data.connectionId !== undefined && data.connectionId !== null && data.connectionId !== '') {
+        const connection = connectionOf(clean(data.connectionId, 160))
+        if (!connection) return { ok: false, supported: false, error: 'CLI 连接不存在', models: [] }
+        agent = cliAgent(connection.agentId)
+        executable = connection.executable || ''
+      } else {
+        agent = cliAgent(clean(data.agentId, 80))
+        executable = clean(data.executable, 4096)
+        if (executable && (!isAbsolute(executable) || executable.includes('\0'))) {
+          return { ok: false, supported: true, error: '可执行文件必须使用绝对路径', models: [] }
+        }
+      }
+      if (!agent) return { ok: false, supported: false, error: '未知的 CLI 类型', models: [] }
+      if (typeof cli.probeModels !== 'function') return { ok: true, supported: false, models: [] }
+      try {
+        return await cli.probeModels({ agentId: agent.id, executable, refresh: data.refresh === true })
+      } catch {
+        return { ok: false, supported: true, error: '无法获取模型列表，请手动输入模型名称', models: [] }
+      }
+    }
+    if (action === 'direct') return openDirect(data.id)
+    if (action === 'navigation') {
+      return {
+        rooms: state.rooms.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).map(room => ({
+          id: room.id, title: room.title, leadId: room.leadId, attention: attention(room), preview: room.rounds.at(-1)?.text?.slice(0, 110),
+          members: roster(room).map(
+          ({ id, name, nickname, mention, avatar, avatarUrl, modelName, role, logo, portrait, kind, agentId }) =>
+            ({ id, name, nickname, mention, avatar, avatarUrl, modelName, role, logo, portrait, kind, agentId })) })),
+        directs: directs.map(({ id, leadId }) => ({ id, bot: visibleBot(botOf(leadId)) })),
+        hiddenWorkspaceIds: [...new Set([...state.rooms, ...directs].map(room => room.teamWorkspaceId).filter(Boolean))],
+        hiddenSessionIds: [...state.rooms, ...directs].flatMap(room => [room.id, ...room.members.map(m => m.sessionId).filter(Boolean), ...(room.previousSessions || [])]),
+      }
+    }
+    if (action === 'roster') return { members: room ? roster(room).map(({ id, name, mention, role, provider, avatar, avatarUrl, logo, portrait, modelName, kind, agentId }) =>
+      ({ id, name, mention, role, provider, avatar, avatarUrl, logo, portrait, modelName, kind, agentId })) : [] }
+    if (action === 'summary') return { room: room ? view(room) : null }
+    if (action === 'view' && room) return { room: view(room, true) }
+    if (action === 'review-view' && room) return { room: { id: room.id, reviews: room.reviews || [] } }
+    if (action === 'list') return { bots: state.bots.map(visibleBot), connections, cliAgents: cli?.agents || [],
+      rooms: state.rooms.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+        .map(room => ({ ...view(room), preview: room.rounds.at(-1)?.text.slice(0, 110) })),
+      legacy: (legacy?.listGroups() || []).filter(g => !state.rooms.some(r => r.legacyId === g.id)).map(g => ({ id: g.id, title: g.title })) }
+    if (action === 'import') {
+      if (migrating.has(data.legacyId)) throw Error('正在读取旧群')
+      migrating.add(data.legacyId)
+      try {
+        const group = legacy?.getGroup(data.legacyId)?.group
+        if (!group) throw Error('旧群不存在')
+        return { ids: await importProfiles(group) }
+      } finally { migrating.delete(data.legacyId) }
+    }
+    if (action === 'bot') {
+      const old = botOf(data.id)
+      if (data.id && !old) throw Error('找不到这只 Bot')
+      const kind = data.kind ?? old?.kind ?? 'model'
+      if (kind !== 'model' && kind !== 'cli') throw Error('请选择 Bot 类型')
+      if (old && kind !== (old.kind ?? 'model')) throw Error('已创建的 Bot 不可更改类型，请创建新的 Bot')
+      const connection = kind === 'cli' ? connectionOf(data.connectionId) : undefined
+      const agent = connection && cliAgent(connection.agentId)
+      const model = kind === 'model'
+        ? (await catalog()).models.find(m => m.provider === data.provider && m.id === data.model)
+        : undefined
+      if (kind === 'cli' && !agent) throw Error('请选择已配置的 CLI 连接')
+      if (kind === 'model' && !model) throw Error('请选择当前可用的模型')
+      const nickname = clean(data.nickname, 40)
+      if (nickname && (nameProblem(nickname) || /[〔〕]/.test(nickname))) throw Error('昵称含有点名保留字符')
+      const bot = old || { id: randomUUID().slice(0, 8) }
+      if (!old && botOf(bot.id)) throw Error('创建冲突，请重试')
+      let image = bot.image
+      if (data.avatarImage !== undefined) {
+        image = data.avatarImage === null ? undefined : validateAvatar(data.avatarImage)
+      }
+      if (data.avatarFrom) {
+        image = botOf(data.avatarFrom)?.image
+        if (!image) throw Error('找不到这张头像')
+      }
+      if (image !== bot.image) bot.imageVersion = randomUUID().slice(0, 8)
+      const cliEffort = kind === 'cli' && agent?.id === 'antigravity' && CLI_EFFORT_LEVELS.includes(data.reasoningEffort)
+        ? data.reasoningEffort : undefined
+      const reasoningEffort = kind === 'cli' ? cliEffort
+        : model?.reasoning?.efforts?.some(e => e.id === data.reasoningEffort) ? data.reasoningEffort : undefined
+      const cliModel = kind === 'cli' && ['codex', 'gemini', 'antigravity'].includes(agent?.id) ? clean(data.cliModel, 160) : ''
+      Object.assign(bot, { kind, nickname, provider: model?.provider, model: model?.id, modelName: model?.name || agent.name,
+        connectionId: connection?.id, ...(cliModel ? { cliModel } : { cliModel: undefined }), reasoningEffort,
+        role: clean(data.role, 200), preference: clean(data.preference, 2000), image,
+        // Preserve numeric crew indices. New portraits use stable names independent of atlas layout.
+        avatar: (Number.isInteger(data.avatar) && data.avatar >= 0 && data.avatar < 13) ||
+          MODEL_PORTRAITS.includes(data.avatar) ? data.avatar : null })
+      if (!old) state.bots.push(bot)
+      save()
+      return { bot: visibleBot(bot) }
+    }
+    if (action === 'create') {
+      if (data.legacyId && state.rooms.some(r => r.legacyId === data.legacyId)) throw Error('旧群已升级')
+      const old = data.legacyId ? legacy?.getGroup(data.legacyId)?.group : null
+      if (data.legacyId && !old) throw Error('旧群不存在')
+      const title = clean(data.title, 60)
+      const workspaceId = clean(data.workspaceId)
+      if (!title || !botOf(data.leadId)) throw Error('请选择主管 Bot，并填写群名')
+      const workspace = workspaceId && projectWorkspace?.(workspaceId)
+      if (projectWorkspace && workspaceId && !workspace) throw Error('关联的工作区已不存在')
+      const imported = old ? state.bots.filter(b => b.legacyKey?.startsWith(old.id + '/')) : []
+      if (old && imported.length !== old.members.filter(m => m.kind === 'native').length) throw Error('请先导入旧群 Bot')
+      const chosen = Array.isArray(data.memberIds) ? data.memberIds : []
+      if (chosen.some(id => !botOf(id))) throw Error('部分 Bot 已不可用，请重新选择')
+      const memberIds = [...new Set([data.leadId, ...imported.map(b => b.id), ...chosen])]
+      if (memberIds.length > 8) throw Error('每群最多八只 Bot，请从旧群 Bot 中选主管')
+      if (old && creating.has(old.id)) throw Error('正在升级旧群')
+      if (old) creating.add(old.id)
+      try {
+        const created = await createConversation({ title, lead: botOf(data.leadId), memberIds, workspace, workspaceId,
+          legacyId: old?.id, settings: data })
+        return { room: view(created) }
+      } finally {
+        if (old) creating.delete(old.id)
+      }
+    }
+    if (!room) throw Error('群不存在')
+    if (action === 'questions') return { questions: [...groupQuestions.values()].filter(entry => entry.roomId === room.id)
+      .map(({ id, botName, questions }) => ({ id, botName, questions })) }
+    if (action === 'answer-question') return answerGroupQuestion(room, data)
+    if (['review-create', 'review-note', 'review-reply', 'review-accept'].includes(action)) return reviewCommand(room, action, data)
+    if (action === 'retry') {
+      const failed = retryableRound(room)
+      if (!failed) throw Error('这个群没有待重试的投递')
+      await controller().prompt({ sessionId: room.id, requestId: randomUUID(), mode: 'queue',
+        content: [{ type: 'text', text: '重试失败投递 ' + failed.key }] }, new AbortController().signal)
+      return { room: view(room) }
+    }
+    if (action === 'project') {
+      const workspaceId = clean(data.workspaceId)
+      if (workspaceId === room.workspaceId) return { room: view(room) }
+      if ([...active.keys()].some(key => key.startsWith(room.id + '/'))) throw Error('群成员正在工作，请结束本轮后切换项目')
+      const workspace = workspaceId ? projectWorkspace?.(workspaceId) : undefined
+      if (workspaceId && !workspace) throw Error('关联的工作区已不存在')
+      const cwd = workspace?.path || join(dirname(file), 'conductor-room-work', room.id)
+      if (!workspace) mkdirSync(cwd, { recursive: true })
+      for (const member of room.members) {
+        if (member.sessionId) (room.previousSessions ??= []).push(member.sessionId)
+        delete member.sessionId
+        delete member.lastSeen
+      }
+      room.workspaceId = workspaceId
+      room.workerCwd = cwd
+    } else if (action === 'title') {
+      const title = clean(data.title, 60)
+      if (!title) throw Error('请输入群名')
+      await controller().rename({ sessionId: room.id, title })
+      room.title = title
+    } else if (action === 'members') {
+      const ids = [...new Set(Array.isArray(data.ids) ? data.ids : [])].filter(id => !room.members.some(member => member.id === id))
+      if (ids.some(id => !botOf(id))) throw Error('部分 Bot 已不可用，请重新选择')
+      if (room.members.length + ids.length > 8) throw Error('每群最多八只 Bot')
+      room.members.push(...ids.map(id => ({ id })))
+      for (const id of ids) record(room, displayName(botOf(id)) + ' 加入群聊')
+    } else if (action === 'member') {
+      if (!botOf(data.id)) throw Error('Bot 不存在')
+      const member = room.members.find(m => m.id === data.id)
+      if (!member && room.members.length >= 8) throw Error('每群最多八只 Bot')
+      if (member) member.role = clean(data.role, 200)
+      else room.members.push({ id: data.id, ...(data.role ? { role: clean(data.role, 200) } : {}) })
+    } else if (action === 'remove') {
+      if (data.id === room.leadId) throw Error('请先指定新的主管')
+      const member = room.members.find(m => m.id === data.id)
+      if (pending.has(member?.sessionId) || runningCli.has(cliKey(room, data.id))) throw Error('这只 Bot 正在回复，请稍后移出')
+      if (member?.sessionId) (room.previousSessions ??= []).push(member.sessionId)
+      room.members = room.members.filter(m => m.id !== data.id)
+      if (member) record(room, displayName(botOf(data.id)) + ' 已移出群聊')
+    } else if (action === 'lead') {
+      if (!room.members.some(m => m.id === data.id)) throw Error('主管必须是本群成员')
+      if (botOf(data.id)?.kind === 'cli') throw Error('请选择模型 Bot 担任主管')
+      if (room.leadId !== data.id) record(room, displayName(botOf(data.id)) + ' 成为主管')
+      room.leadId = data.id
+    } else if (action === 'decide') {
+      const item = room.suggestions?.find(s => s.id === data.suggestionId)
+      if (!item) throw Error('建议已处理或来自其他会话')
+      if (data.accept === true) {
+        const bot = botOf(item.botId)
+        const updated = [bot.preference, item.rule].filter(Boolean).join('\n')
+        if (updated.length > 2000) throw Error('请先精简 Bot 通用偏好')
+        bot.preference = updated
+      }
+      room.suggestions = room.suggestions.filter(s => s !== item)
+    } else if (action === 'rules') {
+      if (room.workspaceId) state.projects[room.workspaceId] = clean(data.rules, 4000)
+      else room.rules = clean(data.rules, 4000)
+    } else if (action === 'max-attempts') {
+      configureReview(room, data)
+    } else if (action === 'accept-assignment') {
+      acceptAssignment(room, data.taskId)
+    } else throw Error('未知操作')
+    save()
+    return { room: view(room) }
+  }
+
+  function suggest(sessionId, rule) {
+    const room = state.rooms.find(r => r.members.some(m => m.sessionId === sessionId))
+    const member = room?.members.find(m => m.sessionId === sessionId)
+    const text = clean(rule, 300)
+    if (!member || !text) throw Error('请在群成员执行会话中提出一条通用偏好')
+    const suggestions = room.suggestions ??= []
+    const same = suggestions.find(item => item.botId === member.id && item.rule === text)
+    if (same) return same
+    if (suggestions.length >= 12) throw Error('请先处理本群的待确认建议')
+    const item = { id: randomUUID(), botId: member.id, rule: text }
+    suggestions.push(item)
+    save()
+    return item
+  }
+
+  function event(sessionId, ev) {
+    const room = conversationOf(sessionId)
+    if (room && !room.direct && ev.type === 'agent/inbox/spliced') {
+      const inputs = (ev.data.inserted || []).filter(m => m.source?.kind === 'user' &&
+        (!m.source.principal || m.source.principal.kind === 'owner'))
+      if (inputs.length) {
+        const admissions = room.admissions ??= []
+        const members = roster(room).map(({ id, nickname, modelName, model, name }) => ({ id, nickname, modelName, model, name }))
+        for (const input of inputs) {
+          const key = input.source.rpcId || input.id
+          if (key && !admissions.some(a => a.key === key)) admissions.push({ key, leadId: room.leadId, members, ...reviewSnapshot(room) })
+        }
+        room.admissions = admissions.slice(-500)
+        save()
+      }
+    }
+    const wait = pending.get(sessionId)
+    if (!wait) return
+    // 任何会话事件都算「还在动」：思考、读文件、跑工具、说话。这样续期的是空闲预算，
+    // 而不是从投递起算的墙钟。未返回的工具调用额外压住空闲计时——工具自己有超时。
+    // 只认本次投递之后的事件：历史回放里的旧 tool/call 没有配对结果，会把空闲计时永久压住。
+    if (!wait.finished && (!ev.time || ev.time >= wait.startedAt)) {
+      const callId = ev.data?.callId || ev.data?.message?.toolCallId
+      if (ev.type === 'tool/call') {
+        wait.tool?.(ev.data?.callId, true)
+        if (ev.data?.name === 'ask_user_question') {
+          wait.questionCall = ev.data?.callId
+          wait.pause?.()
+        }
+      } else if (ev.type === 'tool/result') {
+        wait.tool?.(callId, false)
+        if (callId && callId === wait.questionCall) {
+          delete wait.questionCall
+          wait.resume?.()
+        }
+      } else if (ev.type !== 'turn/end') {
+        wait.touch?.()
+      }
+    }
+    if (ev.type === 'agent/inbox/spliced' && ev.data.target === 'next-turn') {
+      const { start, removedCount = 0, inserted = [], outcome } = ev.data
+      const index = inserted.findIndex(m => m.source?.rpcId === wait.id)
+      const previous = wait.queueIndex
+      if (index >= 0) {
+        wait.admitted = true
+        wait.queueIndex = start + index
+      } else if (previous !== undefined && start <= previous) {
+        if (previous < start + removedCount) {
+          wait.queueIndex = undefined
+          wait.started = outcome !== 'canceled'
+        } else {
+          wait.queueIndex += inserted.length - removedCount
+        }
+      }
+    }
+    if (ev.type === 'user/message' && ev.data?.source?.rpcId === wait.id) {
+      wait.admitted = true
+      wait.started = true
+    }
+    if (!wait.started || wait.finished) return
+    if (ev.type === 'assistant/message') {
+      const text = (ev.data.message?.content || []).filter(b => b.type === 'text').map(b => b.text).join('')
+      if (text) wait.text.push(text)
+    }
+    if (ev.type === 'turn/end') {
+      wait.finished = true
+      const reason = ev.data?.reason
+      if (reason && !['completed', 'yielded'].includes(reason.kind)) {
+        wait.reject(Object.assign(Error(clean(reason.error?.message, 300) || '回合结束：' + reason.kind), { settled: true }))
+      }
+      else wait.resolve(wait.text.join('\n\n') || '（无文字回复）')
+    }
+  }
+
+  async function askCli(room, target, profile, member, content, references, signal, previous, assignment) {
+    const connection = connectionOf(profile.connectionId)
+    if (!connection || !cliAgent(connection.agentId)) throw Error('CLI 连接不可用，请重新绑定 Bot')
+    if (content.some(block => block.type !== 'text') || references.length) {
+      throw Error('CLI Bot 仅接收文字，请提供群工作区里的文件路径或粘贴必要内容')
+    }
+    const key = cliKey(room, member.id)
+    if (runningCli.has(key)) throw Error('该 CLI Bot 仍在处理本会话的上一条任务')
+    runningCli.add(key)
+    try {
+      const text = content.map(block => block.text).join('\n')
+      const rules = !room.direct && (room.workspaceId ? state.projects[room.workspaceId] : room.rules)
+      const task = [
+        (room.direct ? '你正在与用户单独对话。' : '你正在群聊「' + room.title + '」中。') + '你的名称是 ' + target.name + '。',
+        '分工：' + ((member.role ?? profile.role) || '无'),
+        rules && '项目规则（优先于通用偏好）：\n' + rules,
+        profile.preference && '通用偏好：\n' + profile.preference,
+        previous && (room.direct ? '本私聊近期消息：\n' : '本群近期消息：\n') + previous,
+        '本轮用户消息：\n' + text,
+        assignment && '主管分工（只完成这项任务，回报结论与依据）：\n' + assignment,
+      ].filter(Boolean).join('\n\n')
+      signal?.throwIfAborted()
+      target.requestId ||= randomUUID()
+      save()
+      const checkGrant = () => {
+        if (target.parentTaskId && (!target.cliReworkGrant || target.cliReworkGrant !== room.cliReworkGrant || !room.allowCliRework)) {
+          throw Error('CLI 自动返工授权已撤销')
+        }
+      }
+      // Discovery can itself launch a process. A queued job or a slow probe
+      // must not outlive the grant that authorized this particular revision.
+      checkGrant()
+      const probe = cli.probeModels && (options => { checkGrant(); return cli.probeModels(options) })
+      const effectiveConnection = await resolveEffectiveCliConnection(connection, profile, probe, signal)
+      checkGrant()
+      signal?.throwIfAborted()
+      const output = (await cli.run({ connection: effectiveConnection, cwd: room.workerCwd, task, signal })).trim()
+      return output || '（CLI 无文字输出）'
+    } finally {
+      runningCli.delete(key)
+    }
+  }
+
+  async function ask(room, target, content, references, signal, previous, coordination = null, assignment = null) {
+    const botId = target.memberId || target.id
+    const profile = botOf(botId)
+    const member = room.members.find(m => m.id === botId)
+    if (!member || !profile) throw Error('Bot 已不可用')
+    if (profile.kind === 'cli') return askCli(room, target, profile, member, content, references, signal, previous, assignment)
+    if (!member.sessionId) {
+      const cwd = room.workerCwd || (await controller().resolveAgent(room.id)).agent?.session.header.cwd
+      if (!cwd) throw Error('无法确定群工作区目录')
+      const { sessionId } = await controller().create({ sessionId: 'session-' + randomUUID(), cwd })
+      member.sessionId = sessionId
+      save()
+    }
+    const resolved = await controller().resolveAgent(member.sessionId)
+    if (!resolved.agent) throw Error('成员会话无法打开')
+    const agent = resolved.agent
+    const selection = { provider: profile.provider, model: profile.model,
+      ...(profile.reasoningEffort ? { reasoningEffort: profile.reasoningEffort } : {}) }
+    if (!(await catalog()).models.some(m => m.provider === selection.provider && m.id === selection.model)) {
+      throw Error('模型不可用，请在 Bot 资料中重新绑定')
+    }
+    if (modelInfo && content.some(block => block.type === 'image' && !block.offloaded) &&
+        (await modelInfo(selection))?.inputModalities?.includes('image') === false) {
+      throw Error('绑定的模型不支持图片输入')
+    }
+    agent.model.select(selection)
+    const context = [
+      room.direct ? '你正在与用户单独对话，你的名称是 ' + target.name : '你是群聊中的 ' + target.name,
+      (room.direct ? '默认分工：' : '本群分工：') + ((member.role ?? profile.role) || '无'),
+      '通用偏好：' + (profile.preference || '无'),
+      !room.direct && '优先执行的规则：' + ((room.workspaceId ? state.projects[room.workspaceId] : room.rules) || '无'),
+      coordination ? '你是主管。遇到需要不同分工的任务，使用 conductor_delegate 一次列出多个具体子任务（可附带 acceptanceCriteria 验收标准）。' +
+        '工具会并行派工并返回成员的结果；若结果被截断可用 conductor_read_assignment 分页读取已保存的输出（最多约 2 万字，超长原文的其余部分不会保存）。' +
+        reviewInstructions(coordination) +
+        '本条消息最多执行 ' + MAX_TASKS_PER_ROUND + ' 项分工（含返工）。请清晰汇总结果和未完成事项。小问题可直接回答。' +
+        '本群可委派成员及 ID：' + JSON.stringify(roster(room).filter(bot => bot.id !== target.id)
+          .map(({ id, name, role }) => ({ id, name, role }))) : '',
+      assignment ? '你收到主管委派。只完成这项分工，将结论和依据交还主管：\n' + assignment : '',
+      previous && (room.direct ? '近期私聊：\n' : '本群近期消息：\n') + previous,
+    ].filter(Boolean).join('\n')
+    const id = target.requestId ||= randomUUID()
+    const contextId = target.contextId ||= randomUUID()
+    save()
+    signal?.throwIfAborted()
+    if (pending.has(member.sessionId)) throw Error('该成员仍在处理上一条消息')
+    const cliBudget = coordination && room.members.some(m => botOf(m.id)?.kind === 'cli')
+      ? Math.max(...cli.timeouts) * 60_000 : 0
+    const idleMs = Number(profile.idleMinutes) > 0 ? profile.idleMinutes * 60_000 : deliveryIdleMs
+    const maxMs = (Number(profile.maxMinutes) > 0 ? profile.maxMinutes * 60_000 : deliveryMaxMs) + cliBudget
+    const abortText = reason => reason === 'idle' ? `投递中断：${span(idleMs)}没有新进展`
+      : reason === 'max' ? `投递超时：超过 ${span(maxMs)}仍未结束`
+        : reason === 'parent' ? '投递被上级取消' : '投递已中止'
+    let stopWait = () => {}
+    const groupQuestionLifetime = room.direct ? null : new AbortController()
+    try {
+      return await new Promise((resolve, reject) => {
+        let settled = false
+        let idleTimer = null
+        let hardTimer = null
+        const clearTimers = () => {
+          clearTimeout(idleTimer)
+          clearTimeout(hardTimer)
+          idleTimer = hardTimer = null
+        }
+        // 一轮投递的预算是「空闲 + 硬上限」，不是墙钟：只要成员还在出事件（思考、读文件、
+        // 调工具、说话）就续期；只有连续 idleMs 没有任何事件，或超过 maxMs，才判失败。
+        const wait = {
+          id, text: [], started: false, coordination, finished: false,
+          group: groupQuestionLifetime && { roomId: room.id, botName: target.name, signal: groupQuestionLifetime.signal },
+          startedAt: Date.now(), openTools: new Set(), paused: false, live: false,
+          settle(fn) {
+            if (settled) return
+            settled = true
+            wait.finished = true
+            clearTimers()
+            signal?.removeEventListener('abort', onParentAbort)
+            fn()
+          },
+          resolve: value => wait.settle(() => resolve(value)),
+          reject: error => wait.settle(() => reject(error)),
+        }
+        stopWait = () => {
+          clearTimers()
+          signal?.removeEventListener('abort', onParentAbort)
+        }
+        const arm = () => {
+          clearTimeout(idleTimer)
+          idleTimer = null
+          if (!wait.live || settled || wait.paused || wait.openTools.size) return
+          idleTimer = setTimeout(() => abortWith('idle'), idleMs)
+        }
+        const abortWith = reason => {
+          if (settled) return
+          const partial = wait.text.join('\n\n').slice(0, 20000)
+          // 先落定再取消：取消会立刻带出一个 turn/end 事件，先 settle 才能保证
+          // 用户看到的是「中断原因」，而不是被那条 turn/end 抢先写成「回合结束：aborted」。
+          wait.settle(() => reject(Object.assign(Error(abortText(reason)), {
+            settled: true, ...(partial ? { partialOutput: partial } : {}),
+          })))
+          agent.cancel?.({ kind: 'parent' })
+        }
+        const onParentAbort = () => abortWith('parent')
+        wait.touch = () => { if (!settled) arm() }
+        wait.tool = (callId, open) => {
+          if (settled || !callId) return
+          if (open) wait.openTools.add(callId)
+          else wait.openTools.delete(callId)
+          arm()
+        }
+        wait.pause = () => {
+          if (settled) return
+          wait.paused = true
+          clearTimeout(idleTimer)
+          idleTimer = null
+        }
+        wait.resume = () => {
+          if (settled || !wait.paused) return
+          wait.paused = false
+          arm()
+        }
+        wait.change = () => {
+          if (settled) return
+          wait.live = true
+          arm()
+          if (wait.admitted) {
+            if (agent.status === 'idle') {
+              if (wait.queueIndex !== undefined) agent.inbox.remove(id)
+              agent.inbox.remove(contextId)
+              wait.reject(Object.assign(Error('宿主上次中断，请重试该成员'), { settled: true }))
+            }
+            return
+          }
+          agent.inject({ id: contextId, role: 'user', source: { kind: 'conductor-room-context', form: 'instructions' }, content: [{ type: 'text', text: context }] })
+          for (const reference of references) agent.inject(reference)
+          agent.followup({ id, role: 'user', source: { kind: 'user', rpcId: id }, content })
+        }
+        pending.set(member.sessionId, wait)
+        signal?.addEventListener('abort', onParentAbort, { once: true })
+        hardTimer = setTimeout(() => abortWith('max'), maxMs)
+        for (const ev of agent.session.snapshotEvents(0)) {
+          event(member.sessionId, ev)
+          if (wait.finished) return
+        }
+        wait.change()
+      })
+    } finally {
+      groupQuestionLifetime?.abort()
+      stopWait()
+      pending.delete(member.sessionId)
+    }
+  }
+
+  function canDelegate(sessionId) {
+    const wait = pending.get(sessionId)
+    return Boolean(wait?.started && !wait.finished && wait.coordination)
+  }
+
+  function cliReworkAllowed(coordination) {
+    return coordination.reviewMode === 'auto' && Boolean(coordination.cliReworkGrant) &&
+      coordination.room.cliReworkGrant === coordination.cliReworkGrant && coordination.room.allowCliRework === true
+  }
+
+  function reviewInstructions(coordination) {
+    if (coordination.reviewMode === 'summary') return '收到成员结果后直接汇总，本轮不自动审查或返工。'
+    const check = '用 conductor_review_assignment 逐项核验。符合标准则 approve，存在实质问题则 reject 并给出具体修改建议。'
+    if (coordination.reviewMode === 'suggest') return check + '只提出建议，禁止自动返工、改派或另起任务重复执行。'
+    return check + '每项最多提交 ' + coordination.maxAttempts + ' 次（含首稿）。' +
+      (cliReworkAllowed(coordination) ? '本群允许 CLI 自动返工。' : 'CLI 自动返工未授权，不能将修改任务交给 CLI。') +
+      '达到上限或需要确认时停止新增派工，汇总现有结果和遗留问题，不得另起任务绕过限制。'
+  }
+
+  function canReviewAssignment(sessionId) {
+    return canDelegate(sessionId) && pending.get(sessionId).coordination.reviewMode !== 'summary'
+  }
+
+  // Tasks are appended in execution order, including reassignments.
+  function latestSubmission(history, task) {
+    for (const item of history) if (item.parentTaskId === task.id) task = item
+    return task
+  }
+
+  async function delegate(sessionId, assignments, toolSignal) {
+    if (!canDelegate(sessionId)) throw Error('只有正在处理群消息的主管可以派工')
+    const coordination = pending.get(sessionId).coordination
+    const { room, target, signal } = coordination
+    if (!Array.isArray(assignments) || !assignments.length || assignments.length > 7) throw Error('每次请选择 1 到 7 位成员')
+    const names = roster(room)
+    const history = target.tasks ??= []
+    const seen = new Set()
+    const planned = assignments.map(input => {
+      const member = names.find(bot => bot.id === input?.memberId)
+      const goal = clean(input?.goal, 4000)
+      if (!member || member.id === target.id || !goal || seen.has(member.id)) {
+        throw Error('请为每位其他群成员指定一项具体任务，成员 ID 不能重复')
+      }
+      seen.add(member.id)
+      // A repeated delegation can name either the original assignee or a later reviewer.
+      const matches = task => task.memberId === member.id && task.goal === goal
+      const existing = history.find(task => !task.parentTaskId && matches(task)) || history.findLast(matches)
+      return { member, goal, existing, acceptanceCriteria: clean(input?.acceptanceCriteria, 2000), maxAttempts: input?.maxAttempts }
+    })
+    coordination.calls = (coordination.calls || 0) + 1
+    if (coordination.calls > MAX_DELEGATE_CALLS) throw Error('本次群消息的派工已结束，请根据收到的结果汇总')
+    const fresh = planned.filter(item => !item.existing)
+    if (history.length + fresh.length > MAX_TASKS_PER_ROUND) throw Error('本次群消息最多派出 ' + MAX_TASKS_PER_ROUND + ' 项分工')
+    if (fresh.length && target.assignmentsClosed) throw Error('本轮已停止新增派工，请汇总当前结果')
+    const jobs = planned.map(({ member, goal, acceptanceCriteria, maxAttempts, existing }) => {
+      if (existing) return latestSubmission(history, existing)
+      const task = createTaskRecord({
+        id: randomUUID(), member, goal, acceptanceCriteria,
+        reviewMode: coordination.reviewMode,
+        maxAttempts: Math.min(coordination.maxAttempts, normalizeMaxAttempts(maxAttempts ?? coordination.maxAttempts)),
+      })
+      history.push(task)
+      return task
+    })
+    save()
+    const combined = AbortSignal.any([signal, toolSignal].filter(Boolean))
+    await Promise.all(jobs.map(task => runDelegatedTask(coordination, task, combined)))
+    return JSON.stringify(jobs.map(serializeTaskResult))
+  }
+
+  function runMemberSerialized(coordination, memberId, fn) {
+    const locks = coordination.memberLocks ??= new Map()
+    const prev = locks.get(memberId) || Promise.resolve()
+    const next = prev.catch(() => {}).then(fn)
+    const tail = next.catch(() => {})
+    locks.set(memberId, tail)
+    tail.finally(() => { if (locks.get(memberId) === tail) locks.delete(memberId) })
+    return next
+  }
+
+  function runDelegatedTask(coordination, task, combined, promptOverride = null, bannerTitle = null) {
+    const { room, message, references, previous, recent, publish } = coordination
+    const running = coordination.running ??= new Map()
+    if (!['queued', 'running'].includes(task.status)) return Promise.resolve()
+    if (running.has(task.id)) return running.get(task.id)
+    const work = runMemberSerialized(coordination, task.memberId, async () => {
+      if (task.status === 'done' || task.status === 'failed') return
+      task.status = 'running'
+      task.startedAt = Date.now()
+      delete task.endedAt
+      save()
+      const heading = bannerTitle || ('**分工 · ' + task.name + '**')
+      const body = task.acceptanceCriteria
+        ? task.goal + '\n\n验收标准：' + task.acceptanceCriteria
+        : task.goal
+      publish('[conductor-bot:' + task.memberId + ']: #\n\n' + heading + '\n\n' + body)
+      try {
+        const ctxHistory = botOf(task.memberId)?.kind === 'cli' ? recent : previous
+        const assignmentText = promptOverride || (task.acceptanceCriteria
+          ? task.goal + '\n\n验收标准：\n' + task.acceptanceCriteria
+          : task.goal)
+        const rawReply = await ask(room, task, message.content, references, combined, ctxHistory, null, assignmentText)
+        task.originalReplyChars = rawReply.length
+        task.reply = rawReply.slice(0, TASK_REPLY_STORAGE_LIMIT)
+        task.status = 'done'
+      } catch (error) {
+        task.status = 'failed'
+        task.error = clean(error.summary || error.message, 300) || '执行中断'
+        if (error.partialOutput) {
+          task.originalReplyChars = error.partialOutput.length
+          task.reply = error.partialOutput.slice(0, TASK_REPLY_STORAGE_LIMIT)
+        }
+        if (error.settled) { delete task.requestId; delete task.contextId }
+      }
+      task.endedAt = Math.max(task.startedAt, Date.now())
+      save()
+      publish('[conductor-bot:' + task.memberId + ']: #\n\n**' + task.name + '**\n\n' +
+        (task.status === 'done' ? task.reply : ['未完成：' + task.error, task.reply].filter(Boolean).join('\n\n')))
+    })
+    running.set(task.id, work)
+    return work
+  }
+
+  async function reviewAssignment(sessionId, input = {}, toolSignal) {
+    if (!canDelegate(sessionId)) throw Error('只有正在处理群消息的主管可以核验分工')
+    if (!canReviewAssignment(sessionId)) throw Error('本轮未开启自动审查')
+    const coordination = pending.get(sessionId).coordination
+    const { room, target, signal, publish } = coordination
+    const history = target.tasks ??= []
+    const task = history.find(item => item.id === input.taskId)
+    if (!task) throw Error('找不到对应的分工任务')
+    const latest = latestSubmission(history, task)
+    if (latest !== task) return JSON.stringify(serializeTaskResult(latest))
+    if (task.status !== 'done') throw Error('仅可核验已完成的分工任务')
+    const verdict = input.verdict
+    if (verdict !== 'approve' && verdict !== 'reject') throw Error('verdict 必须为 approve 或 reject')
+    const reviewNote = clean(input.reviewNote, 2000)
+    if (!reviewNote) throw Error('请填写核验意见 reviewNote')
+    if (task.reviewStatus === 'approved') {
+      return JSON.stringify({ taskId: task.id, verdict: 'approved', reviewNote: task.reviewNote || reviewNote, alreadyApproved: true })
+    }
+    const attempt = task.attempt || 1
+    const baseMax = Math.min(coordination.maxAttempts, normalizeMaxAttempts(task.maxAttempts))
+    const stopped = () => JSON.stringify({
+      taskId: task.id, verdict: task.reviewStatus, attempt, maxAttempts: baseMax,
+      hardCapped: task.reviewStatus === 'escalated', reviewNote: task.reviewNote, fixInstructions: task.fixInstructions,
+      nextAction: '本轮已停止追加派工。请汇总现有成果和遗留问题，用户可在「分工」中接受当前稿或继续修改。',
+    })
+    if (['escalated', 'suggested', 'cli_confirmation'].includes(task.reviewStatus)) return stopped()
+    if (verdict === 'approve') {
+      task.reviewStatus = 'approved'
+      task.reviewNote = reviewNote
+      save()
+      publish('[conductor-bot:' + target.id + ']: #\n\n' + formatReviewCard({ task, verdict: 'approved', reviewNote }))
+      return JSON.stringify({ taskId: task.id, verdict: 'approved', attempt, maxAttempts: baseMax, reviewNote })
+    }
+    const budgetReached = history.length >= MAX_TASKS_PER_ROUND
+    const assigneeId = input.reassignTo || task.memberId
+    const isCli = botOf(assigneeId)?.kind === 'cli'
+    const fixInstructions = clean(input.fixInstructions, 4000)
+    let stop
+    if (coordination.reviewMode === 'suggest') stop = 'suggested'
+    else if (attempt >= baseMax || budgetReached || target.reworkClosed) stop = 'escalated'
+    else if (isCli && !cliReworkAllowed(coordination)) stop = 'cli_confirmation'
+    if (stop) {
+      target.assignmentsClosed = true
+      if (stop === 'escalated') target.reworkClosed = true
+      task.reviewStatus = stop
+      task.reviewNote = reviewNote
+      task.fixInstructions = fixInstructions
+      save()
+      publish('[conductor-bot:' + target.id + ']: #\n\n' + formatReviewCard({ task, verdict: stop, reviewNote, budgetReached }))
+      return stopped()
+    }
+    const assignee = roster(room).find(bot => bot.id === assigneeId)
+    if (!assignee || assignee.id === target.id) throw Error('请选择本群有效的其他成员执行返工')
+    if (!fixInstructions) throw Error('打回返工时必须提供具体的修改要求 fixInstructions')
+    task.reviewStatus = 'rejected'
+    task.reviewNote = reviewNote
+    task.fixInstructions = fixInstructions
+    // Record the successor before yielding so concurrent reviews see the same version.
+    const reworkTask = createTaskRecord({
+      id: randomUUID(), member: assignee, goal: task.goal,
+      acceptanceCriteria: task.acceptanceCriteria, parentTask: task,
+    })
+    if (isCli) reworkTask.cliReworkGrant = coordination.cliReworkGrant
+    history.push(reworkTask)
+    save()
+    publish('[conductor-bot:' + target.id + ']: #\n\n' + formatReviewCard({
+      task, verdict: 'rejected', reviewNote, nextTask: reworkTask,
+    }))
+    const reassigned = assignee.id !== task.memberId
+    const reworkPrompt = buildReworkPrompt({
+      parentTask: task, acceptanceCriteria: task.acceptanceCriteria, reviewNote, fixInstructions, isCli, reassigned,
+    })
+    const combined = AbortSignal.any([signal, toolSignal].filter(Boolean))
+    await runDelegatedTask(coordination, reworkTask, combined, reworkPrompt,
+      `**返工（第 ${reworkTask.attempt}/${reworkTask.maxAttempts} 次提交） · ${assignee.name}**`)
+    return JSON.stringify(serializeTaskResult(reworkTask))
+  }
+
+  function readAssignment(sessionId, input = {}) {
+    if (!canDelegate(sessionId)) throw Error('只有正在处理群消息的主管可以读取分工完整结果')
+    const { target } = pending.get(sessionId).coordination
+    const task = (target.tasks || []).find(item => item.id === input.taskId)
+    if (!task) throw Error('找不到对应的分工任务')
+    return JSON.stringify(readTaskOutput(task, { offset: input.offset, limit: input.limit }))
+  }
+
+  async function dispatch(room, message, references, signal, onlyFailed, publish) {
+    const text = message.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
+    const key = message.source?.rpcId || message.id
+    if (!key) throw Error('宿主消息缺少标识')
+    let round = room.rounds.find(r => r.key === key)
+    const admission = room.admissions?.find(a => a.key === key)
+    const members = admission?.members || roster(room)
+    if (!round) {
+      const labels = references.flatMap(m => (m.source.references || []).map(r => r.label).filter(Boolean))
+      const ids = room.direct ? [room.leadId] : recipients(text, members, admission?.leadId || room.leadId, labels)
+      const leadId = admission?.leadId || room.leadId
+      round = { key, text: text.slice(0, 20000),
+        ...(!room.direct && (admission
+          ? { reviewMode: reviewModeOf(admission), reviewLimit: admission.reviewLimit || 1, cliReworkGrant: admission.cliReworkGrant }
+          : reviewSnapshot(room))),
+        coordinatorId: ids.length === 1 && ids[0] === leadId ? leadId : undefined, targets: ids.map(id => ({ id, name: members.find(m => m.id === id).name })) }
+      room.rounds.push(round)
+      room.updatedAt = Date.now()
+      if (admission) room.admissions = room.admissions.filter(a => a !== admission)
+      if (room.rounds.length > 500) room.rounds.shift()
+      save()
+    }
+    const earlier = room.rounds.slice(0, room.rounds.indexOf(round))
+    const previous = earlier.slice(-12)
+      .flatMap(r => ['用户：' + r.text, ...r.targets.filter(t => t.reply).map(t => t.name + '：' + t.reply)]).join('\n').slice(-12000)
+    const targets = onlyFailed ? round.targets.filter(target => target.error && room.members.some(m => m.id === target.id)) : round.targets
+    if (!targets.length) throw Error('这条消息没有可重试的成员')
+    await Promise.all(targets.map(async target => {
+      const speaker = '[conductor-bot:' + target.id + ']: #\n\n**' + target.name.replace(/[\\*`_<>{}\[\]]/g, '\\$&') + '**\n\n'
+      if (target.reply) {
+        publish(speaker + target.reply)
+        return
+      }
+      try {
+        const member = room.members.find(m => m.id === target.id)
+        if (!member) throw Error('Bot 已移出本群')
+        const cursor = earlier.findIndex(r => r.key === member.lastSeen)
+        const delta = cursor < 0 ? previous : earlier.slice(cursor).flatMap((r, i) => [
+          ...(i ? ['用户：' + r.text] : []), ...r.targets.filter(t => t.id !== target.id && t.reply).map(t => t.name + '：' + t.reply),
+        ]).join('\n').slice(-12000)
+        const reviewMode = round.reviewMode ?? (round.reviewLimit ? 'auto' : 'summary')
+        const coordination = !room.direct && round.coordinatorId === target.id && room.members.length > 1
+          ? { room, target, message, references, signal, previous: delta, recent: previous, publish,
+              reviewMode, maxAttempts: round.reviewLimit || 1, cliReworkGrant: round.cliReworkGrant } : null
+        const isCli = botOf(target.id)?.kind === 'cli'
+        target.reply = (await ask(room, target, message.content, references, signal, isCli ? previous : delta, coordination)).slice(0, 20000)
+        member.lastSeen = key
+        delete target.error
+        delete target.partial
+      } catch (e) {
+        target.error = String(e.summary || e.message || e)
+        if (e.partialOutput) target.partial = e.partialOutput.slice(0, 20000)
+        if (e.settled) { delete target.requestId; delete target.contextId }
+      }
+      save()
+      publish(speaker + (target.reply || ['投递失败：' + target.error, target.partial].filter(Boolean).join('\n\n')))
+    }))
+  }
+
+  function startRelay(key, room, message, references, signal, retry) {
+    const job = { replies: [], finished: false, changed: Promise.withResolvers() }
+    const publish = text => {
+      job.replies.push(text)
+      job.changed.resolve()
+      job.changed = Promise.withResolvers()
+    }
+    active.set(key, job)
+    void dispatch(room, message, references, signal, retry, publish)
+      .catch(error => publish((room.direct ? '私聊：' : '群聊：') + error.message))
+      .finally(() => {
+        job.finished = true
+        job.changed.resolve()
+        active.delete(key)
+      })
+    return job
+  }
+
+  function* textChunks(index, text) {
+    yield { type: 'block-start', index, blockType: 'text' }
+    yield { type: 'text-delta', index, text }
+    yield { type: 'block-end', index, block: { type: 'text', text } }
+  }
+
+  function stream(options, next) {
+    const room = conversationOf(options.sessionId)
+    if (!room || options.purpose !== undefined) return next()
+    return (async function* () {
+      let messages = options.messages
+      let message = messages.findLast(m => m.role === 'user' && m.source?.kind === 'user')
+      try {
+        if (!message) throw Error('找不到本轮用户消息')
+        const actor = options.messages.findLast(m => ['user', 'retry'].includes(m.source?.kind))
+        if ([message, actor].some(m => m?.source?.principal && m.source.principal.kind !== 'owner')) throw Error(room.direct ? '私聊仅对工作区所有者开放' : '群聊投递仅对工作区所有者开放')
+        const inputText = message.content.length === 1 && message.content[0].text
+        const retry = !room.direct && typeof inputText === 'string' && inputText.startsWith('重试失败投递 ')
+        if (retry) {
+          const requested = inputText.slice('重试失败投递 '.length)
+          if (!room.rounds.some(round => round.key === requested && round.targets.some(t => t.error))) throw Error('找不到待重试的投递')
+          message = options.messages.find(m => m.source?.kind === 'user' && (m.source.rpcId || m.id) === requested)
+          if (!message) {
+            const source = await controller().resolveAgent(room.id)
+            messages = source.agent?.session.snapshotEvents(0).filter(ev => ev.type === 'user/message').map(ev => ev.data) || []
+            message = messages.find(m => m.source?.kind === 'user' && (m.source.rpcId || m.id) === requested)
+          }
+          if (!message || (message.source.principal && message.source.principal.kind !== 'owner')) throw Error('宿主无法读取原消息')
+        }
+        const key = room.id + '/' + (message.source.rpcId || message.id)
+        let work = active.get(key)
+        if (!work) {
+          const following = messages.slice(messages.indexOf(message) + 1)
+          const end = following.findIndex(m => m.source?.kind === 'user')
+          const references = (end < 0 ? following : following.slice(0, end)).filter(m => m.source?.kind === 'session-reference')
+          work = startRelay(key, room, message, references, options.signal, retry)
+        }
+        let index = 0
+        while (!work.finished || index < work.replies.length) {
+          if (index < work.replies.length) {
+            yield* textChunks(index, work.replies[index])
+            index += 1
+          } else {
+            await work.changed.promise
+          }
+        }
+      } catch (error) {
+        yield* textChunks(0, (room.direct ? '私聊：' : '群聊：') + error.message)
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })()
+  }
+  return { command, event, stream, suggest, avatar, delegate, reviewAssignment, readAssignment, canDelegate, canReviewAssignment, askGroupQuestion,
+    reviewTool, canReview: id => Boolean(reviewingRoom(id)) }
+}

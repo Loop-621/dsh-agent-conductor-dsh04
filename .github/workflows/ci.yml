@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Python tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Node tests
+        run: npm test
+
+      - name: Host + store + client syntax
+        run: |
+          node --check index.js
+          node --check conductor-store.js
+          node --check conductor-groups.js
+          node --check conductor-lead.js
+          node --check conductor-bots.js
+          node --check conductor-bridge.js
+          node --check client.js
+
+      - name: Dynamic plugin syntax
+        run: |
+          node -e "const fs = require('node:fs'); new Function(fs.readFileSync('conductor-dynamic.js', 'utf8')); console.log('dynamic syntax ok')"
