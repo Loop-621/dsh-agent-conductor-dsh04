@@ -18,7 +18,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSyn
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { parseOpenCodeModels } from './conductor-operations.js'
+import { parseOpenCodeModels, resolveModelBilling } from './conductor-operations.js'
 import { createRunStore, normalizeHistoryLimit } from './conductor-store.js'
 import { createGroupStore } from './conductor-groups.js'
 import { createLeadDelivery } from './conductor-lead.js'
@@ -32,7 +32,7 @@ export const name = 'dsh-agent-conductor'
 export const inject = ['tools', 'subprocess']
 
 const AGENTS = [
-  { id: 'codex', name: 'Codex', argv: ['codex', 'exec', '{task}'], install: 'npm i -g @openai/codex（或软链已有 codex-cli：ln -s ~/.codex/plugins/.plugin-appserver/codex ~/.local/bin/codex）' },
+  { id: 'codex', name: 'Codex', argv: ['codex', 'exec', '{task}'], modelsArgv: ['codex', 'app-server', '--listen', 'stdio://'], install: 'npm i -g @openai/codex（或软链已有 codex-cli：ln -s ~/.codex/plugins/.plugin-appserver/codex ~/.local/bin/codex）' },
   { id: 'claude-code', name: 'Claude Code', argv: ['claude', '-p', '{task}', '--output-format', 'text'], install: 'npm i -g @anthropic-ai/claude-code' },
   { id: 'trae', name: 'TraeCode', argv: ['traecli', 'exec', '{task}'], install: 'TraeCode CLI：https://docs.trae.cn/cli_command-line-parameters' },
   { id: 'opencode', name: 'OpenCode', argv: ['opencode', 'run', '{task}'], modelsArgv: ['opencode', 'models'], install: 'npm i -g opencode-ai' },
@@ -202,6 +202,40 @@ function resolveCwd(exec) {
  * ~/.codex/config.toml, which may name a model the current account cannot use;
  * CONDUCTOR_CODEX_MODEL overrides it without touching that file.
  */
+export function parseStartupModel(agentId, stderr) {
+  if (agentId !== 'codex') return null
+  // Only a newline-complete startup block at byte/line zero (or immediately
+  // after the one known stdin notice) is eligible. Never search later log
+  // lines: warnings and errors may quote a convincing old startup header.
+  const lines = String(stderr || '').split(/\r?\n/).slice(0, -1).slice(0, 20)
+  const banner = lines[0] === 'Reading additional input from stdin.' ? 1 : 0
+  const versionedBanner = /^OpenAI Codex v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?: \(research preview\))?$/
+  if (!versionedBanner.test(lines[banner] || '') || lines[banner + 1] !== '--------') return null
+  const close = lines.indexOf('--------', banner + 2)
+  if (close < 0) return null
+  // Reject abnormal code points in the entire candidate block BEFORE any
+  // normalization. CRLF/LF delimiters were consumed by split above; all
+  // remaining controls (including tabs and bare CR), Unicode format/default
+  // ignorables, non-ASCII whitespace/separators, invalid/unassigned/private
+  // characters, and decoding replacement characters are not header evidence.
+  // Printable Unicode (e.g. Chinese workdir names) is allowed in text fields.
+  const abnormal = /[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\uFFFD]|[^\S ]/u
+  if (lines.slice(0, close + 1).some(line => abnormal.test(line))) return null
+  // Recognize known unindented header fields only; unexpected keys, duplicate
+  // keys, extra whitespace before a colon, and quoted/indented blocks fail closed.
+  const knownFields = new Set(['workdir', 'model', 'provider', 'approval', 'sandbox', 'reasoning effort', 'reasoning summaries', 'session id'])
+  const fields = new Map()
+  for (const line of lines.slice(banner + 2, close)) {
+    const match = /^([a-z][a-z0-9]*(?: [a-z0-9]+)*): *([^\r\n]*)$/i.exec(line)
+    if (!match) return null
+    const key = match[1].toLowerCase()
+    if (!knownFields.has(key) || fields.has(key)) return null
+    fields.set(key, match[2])
+  }
+  // An explicit ASCII grammar, not Unicode trim(), determines model IDs.
+  return /^ *([a-z0-9][a-z0-9._:/-]{0,159}) *$/i.exec(fields.get('model') || '')?.[1] || null
+}
+
 export function buildArgv(agent, task, env = process.env) {
   const argv = agent.argv.map((a) => a.split('{task}').join(task))
   if (agent.id === 'codex') {
@@ -294,7 +328,7 @@ function stripModelAnsi(text) {
 export function parseAgyModelsOutput(stdout) {
   if (typeof stdout !== 'string' || stdout.trim() === '') return []
   const found = new Map()
-  const add = (token) => {
+  const add = (token, friendly = '') => {
     const suffix = /^(.*?)[-_.](low|medium|xhigh|high|max)$/i.exec(token)
     const id = suffix ? suffix[1] : token
     const effort = suffix ? suffix[2].toLowerCase() : null
@@ -305,6 +339,7 @@ export function parseAgyModelsOutput(stdout) {
       item = { id, label: id, efforts: new Set() }
       found.set(key, item)
     }
+    if (friendly && item.label === id) item.label = effort ? friendly.replace(new RegExp(' *\\(' + effort + '\\)$', 'i'), '').trim() || id : friendly
     if (effort) item.efforts.add(effort)
   }
   for (const raw of stdout.split(/\r?\n/)) {
@@ -315,7 +350,7 @@ export function parseAgyModelsOutput(stdout) {
     // Comments and diagnostics can mention model-looking words; never surface them.
     if (/^(?:#|\/\/)/.test(line)) continue
     if (/^[|\s+\-=_─━═┄┅┈┉┌┐└┘├┤┬┴┼╭╮╰╯│┃┏┓┗┛┡┩┲┳┻┣┫]+$/.test(line)) continue
-    if (/^(?:error|fatal|panic|failed|failure|warning|warn|unavailable|please|no models?)\b/i.test(line)) continue
+    if (/^(?:error|fatal|panic|failed|failure|warning|warn|unavailable|please|fetching|loading|connecting|retrieving|no models?)\b/i.test(line)) continue
     line = line.replace(/^[-*•·›>]+\s*/, '')
     let picked = null
     for (const match of line.matchAll(MODEL_TOKEN)) {
@@ -336,11 +371,99 @@ export function parseAgyModelsOutput(stdout) {
         }
       }
     }
-    if (picked) add(picked)
+    if (picked) {
+      const row = /^([A-Za-z0-9._/-]+) {2,}(.{1,100})$/.exec(line)
+      const friendly = row && row[1] === picked && !/[\p{C}\p{Zl}\p{Zp}]/u.test(row[2]) ? row[2].trim() : ''
+      add(picked, friendly)
+    }
   }
   return [...found.values()].map(({ id, label, efforts }) => ({
     id, label, efforts: AGY_EFFORT_ORDER.filter(level => efforts.has(level)),
   }))
+}
+
+// Codex app-server JSONL read-only catalog. Only initialize, initialized,
+// and model/list are sent; never create threads, request inference or modify auth.
+// Catalog membership is not entitlement or billing evidence.
+export async function readCodexModelCatalog(child, waitMs, onFailure = () => {}) {
+  let timer, buffer = '', total = 0, phase = 'initialize', requestId = 1, pages = 0
+  const records = new Map(), cursors = new Set()
+  let settled = false, stderrTail = ''
+  let complete
+  const result = new Promise(resolve => { complete = resolve })
+  const finish = value => {
+    if (settled) return
+    settled = true
+    clearTimeout(timer)
+    complete(value)
+  }
+  const fail = (reason) => {
+    if (settled) return
+    const message = /could not find home directory/i.test(stderrTail)
+      ? 'Codex 无法定位用户主目录，请在正常用户会话中检查目录探测或手动登记模型'
+      : reason === 'timeout'
+        ? 'Codex 模型目录请求超时，可稍后刷新或手动登记模型'
+        : phase === 'initialize'
+          ? 'Codex app-server 初始化失败，请检查 CLI 版本或手动登记模型'
+          : 'Codex model/list 请求失败，可稍后刷新或手动登记模型'
+    try { onFailure(message) } catch {}
+    finish(null)
+  }
+  const write = message => {
+    try { child.stdin.write(JSON.stringify(message) + '\n') } catch { fail() }
+  }
+  const request = cursor => {
+    phase = 'models'
+    write({ id: ++requestId, method: 'model/list', params: { limit: 100, ...(cursor ? { cursor } : {}) } })
+  }
+  const onData = chunk => {
+    if (settled) return
+    total += String(chunk).length
+    if (total > 512_000) return fail()
+    buffer += String(chunk)
+    let end
+    while (!settled && (end = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0,end); buffer = buffer.slice(end+1)
+      let msg
+      try { msg = JSON.parse(line) } catch { continue }
+      if (!msg || msg.id !== requestId || msg.method) continue
+      if (msg.error || !msg.result || typeof msg.result !== 'object') return fail()
+      if (phase === 'initialize') {
+        write({ method: 'initialized' })
+        request(null)
+        continue
+      }
+      if (!Array.isArray(msg.result.data) || ++pages > 10) return fail()
+      for (const entry of msg.result.data) {
+        const id = entry?.model
+        if (entry?.hidden === true || typeof id !== 'string' || !/^[a-z0-9][a-z0-9._:/-]{0,159}$/i.test(id)) continue
+        const label = typeof entry.displayName === 'string' && entry.displayName.length <= 100 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(entry.displayName) ? entry.displayName : id
+        records.set(id, { id, label: label || id, efforts: [] })
+        if (records.size > 1000) return fail()
+      }
+      const cursor = msg.result.nextCursor
+      if (cursor == null || cursor === '') return finish([...records.values()])
+      if (typeof cursor !== 'string' || cursor.length > 2048 || cursors.has(cursor) || pages >= 10) return fail()
+      cursors.add(cursor)
+      request(cursor)
+    }
+  }
+  try {
+    if (typeof child.stdin?.write !== 'function' || !child.stdout?.on) return null
+    child.stdout.setEncoding?.('utf8')
+    child.stdout.on('data', onData)
+    child.stderr?.on?.('data', chunk => { stderrTail = (stderrTail + String(chunk)).slice(-4096) }) // bounded; never expose raw diagnostics
+    child.stdin.on?.('error', fail)
+    child.stdout.on?.('error', fail)
+    Promise.resolve(child.done).then(fail,fail)
+    timer = setTimeout(() => fail('timeout'), waitMs)
+    write({ id: 1, method: 'initialize', params: { clientInfo: { name: 'dsh-agent-conductor', title: 'DSH Commander', version: '0.9.1-dsh04.7.1' } } })
+    return await result
+  } finally {
+    clearTimeout(timer)
+    try { child.stdin?.end() } catch {}
+    try { child.terminate?.() } catch {}
+  }
 }
 
 function cloneModelProbe(result) {
@@ -439,6 +562,12 @@ export async function probeCliModels(agent, {
         graceMs: Math.min(waitMs, 2000),
       })
       if (!child) return modelProbeFailure(agent, `无法启动 ${agent.name} 探测模型列表`)
+      if (agent.id === 'codex') {
+        let diagnostic = 'Codex 模型目录不可用，请检查 CLI 版本或手动登记模型'
+        const models = await readCodexModelCatalog(child, waitMs, message => { diagnostic = message })
+        if (!models?.length) return modelProbeFailure(agent, diagnostic)
+        return { ok: true, supported: true, source: 'live', fetchedAt: new Date().toISOString(), models }
+      }
       const out = { text: '', total: 0 }
       const err = { text: '', total: 0 }
       const capture = (target, limit, chunk) => {
@@ -1029,21 +1158,40 @@ export function apply(ctx) {
         return renderPlan({ agent, task: args.task, cwd, argv: previewArgv, timeoutMinutes })
       }
 
-      // Track every real dispatch for the 大肥鱼指挥官 panel; dry-runs are not runs.
+      // The request is the actual model option produced by buildArgv, not the Bot's label.
+      const modelFlag = ({ codex: '-m', gemini: '-m', opencode: '--model', workbuddy: '--model', antigravity: '--model' })[agent.id]
+      const modelIndex = modelFlag ? argv.slice(1, -1).indexOf(modelFlag) + 1 : 0
+      const requestedModel = modelIndex > 0 ? argv[modelIndex + 1] || null : null
+      const metadata = {
+        configuredModel: connection ? (connection.configuredModel === undefined ? connection.model || null : connection.configuredModel) : requestedModel,
+        configuredModelSource: connection?.configuredModelSource || (connection?.model ? 'connection-default' : !connection && requestedModel ? 'environment' : 'cli-default'),
+        requestedModel, startupModel: null, actualModel: null, actualModelSource: null,
+        modelVerificationStatus: requestedModel ? 'requested_unverified' : 'cli_default_unverified',
+        ...resolveModelBilling(agent.id, requestedModel, connection),
+        tokenUsage: null, cost: null,
+      }
       const run = store.begin({ agentId: agent.id, agentName: agent.name,
-        task: connection ? 'CLI Bot 对话任务' : args.task, cwd, argv: connection ? [] : argv })
-      // Report the host process record, not model claims or inferred billing.
+        task: connection ? 'CLI Bot 对话任务' : args.task, cwd, argv: connection ? [] : argv, modelMetadata: metadata })
+      let errHead = ''
+      const finishRun = (status, extra) => {
+        const startupModel = parseStartupModel(agent.id, errHead)
+        if (startupModel) {
+          metadata.startupModel = startupModel
+          metadata.modelVerificationStatus = requestedModel && startupModel !== requestedModel ? 'startup_mismatch' : 'startup_reported'
+        }
+        store.finish(run.id, status, { ...extra, modelMetadata: metadata })
+      }
       const reportExecution = () => {
         if (typeof onExecution === 'function') onExecution({
           runId: run.id, processStatus: run.status, exitCode: run.exitCode,
           startedAt: run.startedAt, endedAt: run.endedAt, outputChars: run.outputChars,
-          requestedModel: connection?.model || null, tokenUsage: null, cost: null,
+          ...metadata,
         })
       }
       reportExecution()
       const subprocess = ctx.get('subprocess')
       if (!subprocess) {
-        store.finish(run.id, 'failed', { error: '宿主 subprocess 服务不可用' })
+        finishRun('failed', { error: '宿主 subprocess 服务不可用' })
         reportExecution()
         throw new Error('宿主 subprocess 服务不可用')
       }
@@ -1054,17 +1202,17 @@ export function apply(ctx) {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         if (exec.signal?.aborted || run.cancelRequested) {
-          store.finish(run.id, 'cancelled')
+          finishRun('cancelled')
           reportExecution()
           throw new Error(run.cancelRequested ? `${agent.name} 已被指挥官面板终止。` : '已取消')
         }
-        store.finish(run.id, 'failed', { error: message })
+        finishRun('failed', { error: message })
         reportExecution()
         throw error
       }
       // Resolution can be asynchronous; do not start a CLI after cancellation.
       if (exec.signal?.aborted || run.cancelRequested) {
-        store.finish(run.id, 'cancelled')
+        finishRun('cancelled')
         reportExecution()
         throw new Error(run.cancelRequested ? `${agent.name} 已被指挥官面板终止。` : '已取消')
       }
@@ -1080,7 +1228,7 @@ export function apply(ctx) {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         const detail = `${agent.name} 启动失败：${message}。安装：${agent.install}`
-        store.finish(run.id, 'failed', { error: detail })
+        finishRun('failed', { error: detail })
         reportExecution()
         throw new Error(detail)
       }
@@ -1091,7 +1239,6 @@ export function apply(ctx) {
       let out = ''
       let tail = ''
       let total = 0
-      let errHead = ''
       let errTail = ''
       let errTotal = 0
       child.stdout?.setEncoding?.('utf8')
@@ -1139,39 +1286,39 @@ export function apply(ctx) {
         // The panel's 终止 button terminates the tree, but that still looks like
         // a normal exit; prefer the explanation the operator actually requested.
         if (run.cancelRequested) {
-          store.finish(run.id, 'cancelled')
+          finishRun('cancelled')
           throw new Error('CONDUCTOR_CANCELLED_BY_PANEL')
         }
         if (outcome && outcome.exitCode === null) {
           const signal = outcome.signal ? ` ${outcome.signal}` : ''
           const message = `${agent.name} 被信号${signal} 终止。`
-          store.finish(run.id, 'terminated', { error: message })
+          finishRun('terminated', { error: message })
           throw new Error(message)
         }
         if (outcome && outcome.exitCode !== 0) {
           const stderrText = formatStderr(errHead, errTail, errTotal).trim()
           const detail = stderrText || clipOutput(out, tail, total)
           const message = `${agent.name} 退出码 ${outcome.exitCode}：${errorDetail(detail)}`
-          store.finish(run.id, 'failed', { exitCode: outcome.exitCode, error: message })
+          finishRun('failed', { exitCode: outcome.exitCode, error: message })
           throw new Error(message)
         }
-        store.finish(run.id, 'done', { exitCode: outcome?.exitCode ?? 0 })
+        finishRun('done', { exitCode: outcome?.exitCode ?? 0 })
       } catch (error) {
         kill()
         const message = error instanceof Error ? error.message : String(error)
         if (message === 'CONDUCTOR_CANCELLED_BY_PANEL' || run.cancelRequested) {
-          store.finish(run.id, 'cancelled')
+          finishRun('cancelled')
           throw new Error(`${agent.name} 已被指挥官面板终止。`)
         }
         if (message === '已取消') {
-          store.finish(run.id, 'cancelled')
+          finishRun('cancelled')
           throw error
         }
         if (message === 'TIMEOUT') {
           const summary = `${agent.name} 超时（${timeoutMinutes} 分钟），已请求终止进程。`
           const stdout = clipOutput(out, tail, total)
           const stderr = formatStderr(errHead, errTail, errTotal).trim()
-          store.finish(run.id, 'timeout', { error: summary })
+          finishRun('timeout', { error: summary })
           const partialOutput = [
             stdout && `超时前 stdout：\n${stdout}`,
             stderr && `超时前 stderr：\n${stderr}`,
@@ -1182,15 +1329,15 @@ export function apply(ctx) {
           // `child.done` itself may reject with an exit-code diagnostic. The
           // explicit non-zero path has already settled, so finish is a no-op
           // there; otherwise ensure the panel does not retain a phantom run.
-          store.finish(run.id, 'failed', { error: message })
+          finishRun('failed', { error: message })
           throw error
         }
         if (/ENOENT|not found/i.test(message)) {
           const hint = `${agent.name} 未安装（或不在 PATH）。安装：${agent.install}`
-          store.finish(run.id, 'failed', { error: hint })
+          finishRun('failed', { error: hint })
           throw new Error(hint)
         }
-        store.finish(run.id, 'failed', { error: message })
+        finishRun('failed', { error: message })
         throw error
       } finally {
         clearTimeout(timer)
@@ -1199,16 +1346,8 @@ export function apply(ctx) {
       }
       const result = clipOutput(out, tail, total)
       if (connection && ['codex', 'workbuddy'].includes(agent.id)) {
-        const requested = connection.model?.trim() || 'CLI 默认（未传入模型参数）'
-        // Codex's text-mode startup header sometimes includes its selected
-        // model on stderr. Never infer a model from assistant prose.
-        const startup = errHead.split(/\r?\n/).slice(0, 20)
-        const banner = startup.findIndex(line => /^OpenAI Codex\b/.test(line.trim()))
-        const stop = startup.findIndex((line, idx) => idx > banner && /^(user|assistant|codex)$/i.test(line.trim()))
-        const modelLine = banner >= 0 && agent.id === 'codex'
-          ? startup.slice(banner + 1, stop > banner ? stop : undefined).find(line => /^model:\s*[a-z0-9][a-z0-9._:/-]{0,159}\s*$/i.test(line.trim()))
-          : undefined
-        const reported = modelLine?.trim().slice(6).trim()
+        const requested = requestedModel || 'CLI 默认（未传入模型参数）'
+        const reported = metadata.startupModel
         return ['本次 CLI 调用模型参数：' + requested,
           'CLI 启动报告模型：' + (reported || '未取得（不是模型自报）'),
           ...(agent.id === 'workbuddy' ? ['本次编辑授权：' + (managedRoom && workbuddyEdit ? 'acceptEdits' : '未额外授权')] : ['本次编辑授权：' + (managedRoom && codexEdit ? 'workspace-write（保留审批）' : '未额外授权')]),

@@ -1385,3 +1385,115 @@ test('Codex and WorkBuddy bot model fields show the inherited request and allow 
     assert.equal(saved.at(-1).cliUseDefault, true)
   }
 })
+
+
+test('frontend billing helper matches backend for saved and legacy preferences', async () => {
+  const {resolveModelBilling} = await import('../conductor-operations.js')
+  const source = SOURCE.slice(SOURCE.indexOf('    function resolveModelBilling('), SOURCE.indexOf('    const modelFee ='))
+  const resolve = new Function(source + '; return resolveModelBilling')()
+  const model = 'opencode/foo-free'
+  for (const config of [{}, {billingModel:model,billing:'metered'}, {billingByModel:{[model]:'unknown'}}, {billingByModel:{[model]:'unknown'},billingExplicitByModel:{[model]:true}}, {billingByModel:{[model]:'subscription'}}]) {
+    assert.deepEqual(resolve('opencode',model,config), resolveModelBilling('opencode',model,config))
+  }
+})
+
+
+test('model editor draft preserves legacy per-model fee when selecting another model, but not after executable change', () => {
+  const source=SOURCE.slice(SOURCE.indexOf('    function resolveModelBilling('),SOURCE.indexOf('    const modelOptions ='))
+  const {draftBilling,storedBilling,resolveModelBilling}=new Function(source+'; return {draftBilling,storedBilling,resolveModelBilling}')()
+  const original={agentId:'opencode',billingModel:'opencode/old-free',billing:'metered'}
+  const legacyUnknown={...original,billingByModel:{'opencode/old-free':'unknown'}}
+  assert.equal(storedBilling(legacyUnknown,'opencode/old-free'),'metered')
+  const same=draftBilling(original,false,'opencode','opencode/new-free','auto')
+  assert.equal(resolveModelBilling('opencode','opencode/old-free',same).pricingType,'metered')
+  const changed=draftBilling(original,true,'opencode','opencode/new-free','auto')
+  assert.equal(resolveModelBilling('opencode','opencode/old-free',changed).pricingSource,'opencode-id-hint')
+})
+
+test('independent model manager opens for WorkBuddy, edits a named saved model and sends only model settings', async () => {
+  const connection = { id:'wb', name:'WorkBuddy', agentId:'workbuddy', executable:'/path/codebuddy', model:'default-model', manualModels:[{id:'custom-model',label:'Custom Name'}], billingByModel:{'custom-model':'subscription'} }
+  const data = { connections:[connection], bots:[], cliAgents:[{id:'workbuddy',name:'WorkBuddy',modelsDiscovery:false}] }
+  const {dock,render}=commanderFixture({data})
+  dock().button('CLI 连接').props.onClick()
+  const drawer=render(dock().find(node=>node.type?.name==='CliConnections'))
+  drawer().button('模型管理').props.onClick()
+  const element=drawer().find(node=>node.type?.name==='ModelManager')
+  assert.ok(element)
+  const calls=[]
+  const manager=render({...element,props:{...element.props,run:async(action,payload)=>{calls.push({action,payload});return {connection}}}})
+  assert.equal(manager().all(node=>node.type==='button'&&node.children.includes('刷新模型')).length,0)
+  manager().all(node=>node.type==='button'&&node.children.includes('编辑模型'))[0].props.onClick()
+  const fields=()=>manager().all(node=>node.type==='input')
+  assert.equal(fields()[0].props.value,'custom-model')
+  assert.equal(fields()[1].props.value,'Custom Name')
+  const fee=()=>manager().find(node=>node.type==='select')
+  assert.equal(fee().props.value,'subscription')
+  fee().props.onChange({target:{value:'unknown'}})
+  await manager().find(node=>node.type==='form').props.onSubmit({preventDefault(){}})
+  assert.deepEqual(calls,[{action:'cli-model-save',payload:{connectionId:'wb',executable:'/path/codebuddy',model:'custom-model',label:'Custom Name',billing:'unknown'}}])
+  assert.equal(fields()[0].props.value,'')
+  element.props.close()
+  drawer().button('编辑').props.onClick()
+  const dropdown=drawer().find(node=>node.type==='select'&&node.props.name==='model')
+  assert.ok(dropdown.children.some(o=>o.props.value==='custom-model'&&o.children[0].includes('Custom Name')))
+})
+
+test('unsupported CLI editors do not show model manager, selector or impossible registration guidance', () => {
+  const connection={id:'cursor',name:'Cursor',agentId:'cursor',executable:'/path/cursor'}
+  const bot={id:'worker',kind:'cli',nickname:'Scout',modelName:'Cursor',connectionId:'cursor'}
+  const {dock,render}=commanderFixture({data:{connections:[connection],bots:[bot],cliAgents:[{id:'cursor',name:'Cursor',modelsDiscovery:false}]}})
+  dock().button('CLI 连接').props.onClick()
+  const drawer=render(dock().find(n=>n.type?.name==='CliConnections'))
+  assert.equal(drawer().find(n=>n.type==='button'&&n.children.includes('模型管理')),undefined)
+  drawer().button('编辑').props.onClick()
+  assert.equal(drawer().find(n=>n.type==='select'&&n.props.name==='model'),undefined)
+  assert.ok(drawer().find(n=>n.type==='small'&&n.children.includes('此 CLI 的模型由 CLI 自身配置，指挥官不覆盖。')))
+  dock().button('Bot').props.onClick()
+  dock().button('编辑 Scout-Cursor').props.onClick()
+  const form=render(dock().find(n=>n.type?.name==='BotForm'))
+  assert.equal(form().find(n=>n.type==='select'&&n.props.name==='cliModel'),undefined)
+  assert.ok(form().find(n=>n.type==='small'&&n.children.includes('此 CLI 的模型由 CLI 自身配置，指挥官不覆盖。')))
+})
+
+test('manual model manager keeps typed alias and fee for whitespace-only ID edits, and marks source once', () => {
+  const connection={id:'wb',name:'WB',agentId:'workbuddy',manualModels:[{id:'custom-model',label:'Friendly'}],billingByModel:{'custom-model':'subscription'}}
+  const {dock,render}=commanderFixture({data:{connections:[connection],bots:[],cliAgents:[{id:'workbuddy',name:'WB',modelsDiscovery:false}]}})
+  dock().button('CLI 连接').props.onClick()
+  const drawer=render(dock().find(n=>n.type?.name==='CliConnections'))
+  drawer().button('模型管理').props.onClick()
+  const manager=render(drawer().find(n=>n.type?.name==='ModelManager'))
+  const row=manager().find(n=>n.type==='li'&&n.props.key==='custom-model')
+  assert.equal(row.children.filter(n=>n?.type==='small'&&n.children.some(v=>typeof v==='string'&&v.includes('已保存/未验证'))).length,1)
+  assert.equal(row.children[0].children[0],'Friendly')
+  manager().button('编辑模型').props.onClick()
+  const fields=()=>manager().all(n=>n.type==='input')
+  const fee=()=>manager().find(n=>n.type==='select')
+  fields()[0].props.onChange({target:{value:' custom-model '}})
+  assert.equal(fields()[1].props.value,'Friendly')
+  assert.equal(fee().props.value,'subscription')
+  fields()[1].props.onChange({target:{value:'New Alias'}})
+  fee().props.onChange({target:{value:'unknown'}})
+  fields()[0].props.onChange({target:{value:'custom-model'}})
+  assert.equal(fields()[1].props.value,'New Alias')
+  assert.equal(fee().props.value,'unknown')
+  fields()[0].props.onChange({target:{value:'new-model'}})
+  assert.equal(fields()[1].props.value,'New Alias')
+  assert.equal(fee().props.value,'auto')
+})
+
+test('changing an executor without automatic discovery clears old draft default and fee', () => {
+  const connection={id:'wb',name:'WB',agentId:'workbuddy',executable:'/old/codebuddy',model:'old-model',billing:'subscription',billingModel:'old-model'}
+  const {dock,render}=commanderFixture({data:{connections:[connection],bots:[],cliAgents:[{id:'workbuddy',name:'WB',modelsDiscovery:false}]}})
+  dock().button('CLI 连接').props.onClick()
+  const drawer=render(dock().find(n=>n.type?.name==='CliConnections'))
+  drawer().button('编辑').props.onClick()
+  const select=()=>drawer().find(n=>n.type==='select'&&n.props.name==='model')
+  const input=()=>drawer().find(n=>n.type==='input'&&n.props.name==='executable')
+  assert.equal(select().props.value,'old-model')
+  input().props.onChange({target:{value:' /old/codebuddy '}})
+  assert.equal(select().props.value,'old-model')
+  input().props.onChange({target:{value:'/new/codebuddy'}})
+  assert.equal(select().props.value,'')
+  assert.deepEqual(select().children.map(n=>n.props.value),[''])
+  assert.ok(drawer().find(n=>n.props.role==='status'&&n.children.includes('路径已更改，默认模型已重置。保存连接后可重新登记模型。')))
+})

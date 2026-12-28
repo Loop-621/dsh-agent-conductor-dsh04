@@ -339,6 +339,10 @@ def run_agent(argv, cwd, timeout=DEFAULT_TIMEOUT_MINUTES * 60):
 
 
 def main():
+    # Keep CLI results printable on legacy Windows pipes, including U+FFFD.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     raw_args = sys.argv[1:]
     if raw_args and raw_args[0] in ("doctor", "list", "--list", "-l"):
         doctor()

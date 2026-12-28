@@ -31,12 +31,26 @@ const FINAL_STATUSES = new Set(['done', 'failed', 'cancelled', 'timeout', 'termi
 
 // Store summaries and bounded tails for timed-out runs so interrupted work
 // can be recovered. Command arguments and full transcripts stay in memory.
+function normalizeModelMetadata(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const id = x => typeof x === 'string' && x.trim() ? x.trim().slice(0,160) : null
+  return {
+    configuredModel: id(value.configuredModel), configuredModelSource: id(value.configuredModelSource),
+    requestedModel: id(value.requestedModel), startupModel: id(value.startupModel),
+    actualModel: id(value.actualModel), actualModelSource: id(value.actualModelSource),
+    modelVerificationStatus: id(value.modelVerificationStatus),
+    pricingType: ['free','subscription','metered'].includes(value.pricingType) ? value.pricingType : 'unknown',
+    pricingSource: id(value.pricingSource), tokenUsage: null, cost: null,
+  }
+}
+
 function persistable(run) {
   return {
     id: run.id, agentId: run.agentId, agentName: run.agentName,
     taskPreview: run.taskPreview, taskLength: run.taskLength, cwd: run.cwd.slice(0, 4096),
     status: run.status, startedAt: run.startedAt, endedAt: run.endedAt,
     exitCode: run.exitCode, outputChars: run.outputChars, error: run.error,
+    ...(run.modelMetadata ? { modelMetadata: normalizeModelMetadata(run.modelMetadata) } : {}),
     ...(run.status === 'timeout' ? { stdoutTail: run.stdout, stderrTail: run.stderr } : {}),
   }
 }
@@ -55,6 +69,7 @@ function restoreRun(value) {
     exitCode: Number.isSafeInteger(value.exitCode) ? value.exitCode : null,
     outputChars: count(value.outputChars), error: preview(value.error, ERROR_PREVIEW_CHARS) || null,
     argv: [],
+    modelMetadata: normalizeModelMetadata(value.modelMetadata),
     stdout: value.status === 'timeout' ? tailText(value.stdoutTail, ROLLING_OUTPUT_CHARS) : '',
     stderr: value.status === 'timeout' ? tailText(value.stderrTail, ROLLING_OUTPUT_CHARS) : '',
     cancelRequested: false, cancel: null, lastOutputAt: null,
@@ -154,6 +169,7 @@ export function createRunStore(options = {}) {
       error: run.error,
       cancelRequested: run.cancelRequested,
       lastOutputAt: run.lastOutputAt,
+      ...(run.modelMetadata ? { modelMetadata: normalizeModelMetadata(run.modelMetadata) } : {}),
     }
     if (detail) view.argv = run.argv
     return view
@@ -169,6 +185,7 @@ export function createRunStore(options = {}) {
       taskPreview: preview(task, TASK_PREVIEW_CHARS),
       taskLength: task.length,
       cwd: typeof init?.cwd === 'string' ? init.cwd : '',
+      modelMetadata: normalizeModelMetadata(init?.modelMetadata),
       argv: Array.isArray(init?.argv) ? init.argv.slice() : [],
       status: 'running',
       startedAt,
@@ -242,6 +259,7 @@ export function createRunStore(options = {}) {
     if (!run) return null
     active.delete(runId)
     run.cancel = null
+    if (extra.modelMetadata) run.modelMetadata = normalizeModelMetadata(extra.modelMetadata)
     run.status = status
     run.endedAt = Math.max(run.startedAt, now())
     if (typeof extra.exitCode === 'number') run.exitCode = extra.exitCode

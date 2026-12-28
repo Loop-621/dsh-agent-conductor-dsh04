@@ -110,14 +110,14 @@ claude-sonnet-5-5-high    Claude Sonnet 5.5 (High)
 test('parseAgyModelsOutput stays calibrated against real successful agy models output', () => {
   const parsed = parseAgyModelsOutput(REAL_SAMPLE_OUTPUT)
   assert.deepEqual(parsed, [
-    { id: 'gemini-4-neon', label: 'gemini-4-neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
-    { id: 'gemini-4-carbon', label: 'gemini-4-carbon', efforts: ['low', 'medium', 'high'] },
-    { id: 'gemini-helium', label: 'gemini-helium', efforts: ['low', 'medium', 'high', 'xhigh'] },
-    { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] },
-    { id: 'gemini-pro-orchestrator-neon', label: 'gemini-pro-orchestrator-neon', efforts: [] },
-    { id: 'gemini-pro-orchestrator', label: 'gemini-pro-orchestrator', efforts: [] },
-    { id: 'claude-opus-5-5', label: 'claude-opus-5-5', efforts: ['low', 'medium', 'high'] },
-    { id: 'claude-sonnet-5-5', label: 'claude-sonnet-5-5', efforts: ['low', 'medium', 'high'] },
+    { id: 'gemini-4-neon', label: 'Gemini Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-4-carbon', label: 'Gemini Carbon', efforts: ['low', 'medium', 'high'] },
+    { id: 'gemini-helium', label: 'Gemini Helium', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-4-hydrogen', label: 'Gemini Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', efforts: [] },
+    { id: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', efforts: [] },
+    { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'] },
+    { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'] },
   ])
   // 23 output rows fold into 8 selectable models / 21 effort variants. The
   // progress line is discarded, and non-effort suffixes such as "-neon" stay
@@ -503,10 +503,10 @@ test('POST /conductor/native/cli-models works through apply auth and serves meta
   // Metadata advertised to the client is derived from the AGY modelsArgv configuration.
   const listed = await hit(route.handler, { url: '/conductor/native/list', headers: { host: HOST_HEADER } })
   assert.equal(listed.status, 200)
-  assert.deepEqual(listed.json.cliAgents.filter(agent => agent.modelsDiscovery === true).map(agent => agent.id), ['opencode', 'antigravity'])
+  assert.deepEqual(listed.json.cliAgents.filter(agent => agent.modelsDiscovery === true).map(agent => agent.id), ['codex', 'opencode', 'antigravity'])
   assert.equal(listed.json.cliAgents.length >= 10, true)
-  assert.equal(listed.json.cliAgents.every(agent => agent.modelsDiscovery === (['opencode', 'antigravity'].includes(agent.id))), true)
-  for (const id of ['codex', 'gemini', 'claude-code']) assert.equal(listed.json.cliAgents.find(agent => agent.id === id)?.modelsDiscovery, false)
+  assert.equal(listed.json.cliAgents.every(agent => agent.modelsDiscovery === (['codex', 'opencode', 'antigravity'].includes(agent.id))), true)
+  for (const id of ['gemini', 'claude-code']) assert.equal(listed.json.cliAgents.find(agent => agent.id === id)?.modelsDiscovery, false)
 
   const saved = await hit(route.handler, {
     method: 'POST', url: '/conductor/native/cli-save', headers: { host: HOST_HEADER },
@@ -553,4 +553,101 @@ test('POST /conductor/native/cli-models works through apply auth and serves meta
   assert.equal(unknown.status, 200)
   assert.deepEqual(unknown.json, { ok: false, supported: false, error: '未知的 CLI 类型', models: [] })
   assert.equal(host.calls.length, 3)
+})
+
+test('Antigravity startup progress with domains does not become a model', () => {
+  assert.deepEqual(parseAgyModelsOutput('Fetching models from account.example.com\nLoading https://example.com\n'), [])
+})
+
+test('Codex app-server reads paginated model list only, uses invocation model ID, caches, and closes', async () => {
+  const agent = { id:'codex', name:'Codex', argv:['codex','exec','{task}'], modelsArgv:['codex','app-server','--listen','stdio://'] }
+  const sent = [], spawned = []
+  let closed = 0, terminated = 0
+  const subprocess = { resolveExecutable: async cmd => cmd, spawn(options) {
+    spawned.push(options.argv)
+    const child = { stdout:makeStream(), stderr:makeStream(), done:new Promise(()=>{}), terminate(){terminated++} }
+    child.stdin = { end(){closed++}, write(line) {
+      const msg=JSON.parse(line); sent.push(msg)
+      let result
+      if(msg.method==='initialize') result={userAgent:'codex'}
+      else if(msg.method==='model/list') result=msg.params.cursor ? { data:[{model:'other-1',displayName:'Other'}],nextCursor:null } : {
+        data:[{id:'directory-id',model:'real-request-model',displayName:'Friendly'}, {model:'hidden-model',hidden:true}, {model:'--bad'}],nextCursor:'page2'
+      }
+      if(result) setImmediate(()=>{const line=JSON.stringify({id:msg.id,result})+'\n';child.stdout.emit('data',line.slice(0,10));child.stdout.emit('data',line.slice(10))})
+    } }
+    return child
+  }}
+  const executable=uniqueExecutable('codex-app')
+  const res=await probeCliModels(agent,{executable,subprocess,timeoutMs:1000})
+  assert.equal(res.ok,true)
+  assert.deepEqual(res.models,[{id:'real-request-model',label:'Friendly',efforts:[]},{id:'other-1',label:'Other',efforts:[]}])
+  assert.deepEqual(sent.map(m=>m.method),['initialize','initialized','model/list','model/list'])
+  assert.equal(sent.at(-1).params.cursor,'page2')
+  assert.deepEqual(spawned[0],[executable,'app-server','--listen','stdio://'])
+  assert.equal(closed,1);assert.equal(terminated,1)
+  assert.equal((await probeCliModels(agent,{executable,subprocess})).source,'cache')
+  assert.equal(spawned.length,1)
+})
+
+test('Codex catalog rejects RPC failure, repeated cursor, premature exit and timeout, without partial results', async () => {
+  const {readCodexModelCatalog}=await import('../index.js')
+  for (const mode of ['error','cursor','exit','timeout']) {
+    let ended=0, terminated=0
+    const child={stdout:makeStream(),stderr:makeStream(),done:mode==='exit'?Promise.resolve({exitCode:1}):new Promise(()=>{}),terminate(){terminated++}}
+    child.stdin={end(){ended++},write(line){
+      if(mode==='timeout'||mode==='exit')return
+      const m=JSON.parse(line)
+      if(m.method==='initialized')return
+      const result=m.method==='initialize'?{userAgent:'codex'}:{data:[{model:'test-model'}],nextCursor:'repeat'}
+      const r=mode==='error'?{id:m.id,error:{code:-32601}}:{id:m.id,result}
+      setImmediate(()=>child.stdout.emit('data',JSON.stringify(r)+'\n'))
+    }}
+    assert.equal(await readCodexModelCatalog(child,50),null,mode)
+    assert.equal(ended,1);assert.equal(terminated,1)
+  }
+})
+
+test('Codex JSONL discovery works through a real local child process with fragmented responses and no inference', async t => {
+  const {spawn}=await import('node:child_process')
+  const {readCodexModelCatalog}=await import('../index.js')
+  const script=`
+    const rl=require('node:readline').createInterface({input:process.stdin});
+    let initialized=false;
+    rl.on('line',line=>{
+      const m=JSON.parse(line);
+      let result;
+      if(m.method==='initialize') result={userAgent:'fixture'};
+      else if(m.method==='initialized'){initialized=true;return;}
+      else if(m.method==='model/list'&&initialized)result={data:[{id:'internal',model:'fixture-model',displayName:'Fixture'}],nextCursor:null};
+      else process.exit(4);
+      const out=JSON.stringify({id:m.id,result})+'\\n';
+      process.stdout.write(out.slice(0,7));setTimeout(()=>process.stdout.write(out.slice(7)),5);
+    });`
+  const child=spawn(process.execPath,['-e',script],{stdio:['pipe','pipe','pipe']})
+  const done=new Promise(resolve=>child.once('close',(exitCode,signal)=>resolve({exitCode,signal})))
+  t.after(()=>child.kill())
+  const data=await readCodexModelCatalog({stdin:child.stdin,stdout:child.stdout,stderr:child.stderr,done,terminate:()=>child.kill()},2000)
+  assert.deepEqual(data,[{id:'fixture-model',label:'Fixture',efforts:[]}])
+  await done
+})
+
+test('Codex catalog gives bounded fixed diagnostics for home directory failure and timeout without exposing raw stderr', async () => {
+  const {readCodexModelCatalog}=await import('../index.js')
+  for (const mode of ['home','timeout']) {
+    let closed=0, terminated=0, resolveDone
+    const child={stdout:makeStream(),stderr:makeStream(),done:new Promise(resolve=>{resolveDone=resolve}),terminate(){terminated++}}
+    child.stdin={end(){closed++},write(){
+      if(mode==='home') setImmediate(()=>{
+        child.stderr.emit('data','private-token-fixture: Could not find ')
+        child.stderr.emit('data','home directory')
+        resolveDone({exitCode:1})
+      })
+    }}
+    const messages=[]
+    assert.equal(await readCodexModelCatalog(child,30,message=>messages.push(message)),null)
+    assert.equal(messages.length,1)
+    assert.match(messages[0],mode==='home'?/无法定位用户主目录/:/超时/)
+    assert.doesNotMatch(messages[0],/private-token-fixture/)
+    assert.equal(closed,1);assert.equal(terminated,1)
+  }
 })

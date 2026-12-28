@@ -283,5 +283,21 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(probes[0][1].get("errors"), "replace")
 
 
+class ConsoleEncodingTests(unittest.TestCase):
+    def test_main_survives_gbk_output_with_unsupported_characters(self):
+        code = (
+            "import runpy,sys; "
+            "m=runpy.run_path(sys.argv[1]); "
+            "main=m['main']; "
+            "main.__globals__['doctor']=lambda: print(chr(0xfffd)+chr(0x2705)); "
+            "sys.argv=['dispatch.py','doctor']; main()"
+        )
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(MODULE_PATH)],
+                                env={**os.environ, "PYTHONIOENCODING": "gbk"},
+                                capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"\\ufffd", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

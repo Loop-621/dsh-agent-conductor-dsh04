@@ -1,6 +1,6 @@
 # 大肥鱼指挥官 — DSH 0.4.0-rc.1 非官方兼容测试版
 
-版本：0.9.1-dsh04.5
+版本：0.9.1-dsh04.7.1
 
 本地二次开发包，基于 MJorgin/dsh-agent-conductor 原版 0.9.0（MIT）。
 保留原版权、包名、界面、13 个 CLI 类型和用户数据位置；没有发布到 npm 或冒充官方维护版本。
@@ -8,25 +8,32 @@
 
 ## GitHub 安装
 
-本构建的 GitHub 仓库：https://github.com/Loop-621/dsh-agent-conductor-dsh04
+可直接从本仓库安装非官方兼容版：
 
-1. 打开 DSH 的 插件 → 添加插件，输入 `https://github.com/Loop-621/dsh-agent-conductor-dsh04`，安装并启用。
-2. 或在命令行执行 `dsh plugin --profile desktop add github:Loop-621/dsh-agent-conductor-dsh04`。
-3. 安装后不需要保留本地 tgz 文件；仓库根目录本身就是可安装的 DSH bundle。
+1. 在 DSH 0.4.0-rc.1 打开 **插件 → 添加**，输入 `https://github.com/Loop-621/dsh-agent-conductor-dsh04`（或 `github:Loop-621/dsh-agent-conductor-dsh04`）。
+2. 或在已确认目标 profile 的终端运行：
+
+   ```powershell
+   dsh plugin --profile desktop add github:Loop-621/dsh-agent-conductor-dsh04
+   ```
+
+3. 安装后确认版本号为 `0.9.1-dsh04.7.1`，插件已启用且处于 active。Git 安装需要能访问 GitHub，profile 锁文件会记录实际提交。
+
+不要将上游 npm 名 `dsh-agent-conductor` 或 README 中的上游 GitHub 地址安装到 DSH 0.4.0-rc.1。下方 Windows 安装保留为离线/本地 `.tgz` 备选路径。
 
 ## Windows 安装
 
-1. 将 `dsh-agent-conductor-0.9.1-dsh04.5.tgz` 保存到固定目录，例如 `D:\AI\DSH-plugins\`。不要解压安装包，不要移动或删除该存档（本地安装依赖可能使用其绝对路径）。
+1. 将 `dsh-agent-conductor-0.9.1-dsh04.7.1.tgz` 保存到固定目录，例如 `D:\AI\DSH-plugins\`。不要解压安装包，不要移动或删除该存档（本地安装依赖可能使用其绝对路径）。
 2. 关闭运行中的任务，并备份 DSH 配置、会话与工作区数据。已经卸载旧版的用户无需再次卸载。若插件列表中实际仍有同名已安装包，确认需要替换并备份后先从 UI 卸载。
 3. 打开 DSH 0.4.0-rc.1 → 插件 → 已安装 → 添加插件。输入下载文件的实际完整绝对路径，例如：
-   `D:\AI\DSH-plugins\dsh-agent-conductor-0.9.1-dsh04.5.tgz`
+   `D:\AI\DSH-plugins\dsh-agent-conductor-0.9.1-dsh04.7.1.tgz`
    若界面有本地文件安装入口，则选择该文件。核对包名、版本和本地来源后安装并启用。
 4. 完全退出并重启 DSH。打开“指挥官”，检查原有群和 CLI 连接仍然存在。
 5. 如果 UI 未接受本地路径，可用已安装的目标版本 dsh 命令进行安装（先确认 `dsh --version`，实际 profile 按桌面版本配置；不要误装到 Web 的 profile）：
 
    ```powershell
    dsh --version
-   dsh plugin --profile desktop add "D:\AI\DSH-plugins\dsh-agent-conductor-0.9.1-dsh04.5.tgz"
+   dsh plugin --profile desktop add "D:\AI\DSH-plugins\dsh-agent-conductor-0.9.1-dsh04.7.1.tgz"
    ```
 
    如果没有 dsh 命令或界面报错，请提供报错或诊断日志再排查，不需要改用 API Key。不要使用跳过版本检查的参数。
@@ -39,7 +46,36 @@
 - 新版工具注册不再接受旧式 `register(tool, {when})` 第二参数。通过动态 ToolRegistry inclusion 实现按 Agent 的可见性，有执行时权限复核。主管委派/审核、分段审校等功能不会因第二参数被忽略而全局开放。
 - 不修改或读取外部软件登录凭据，不跳过权限审批，不增加任何计费调用，不引入新的网络服务。
 
-## 04.5 协作管理增强（本次版本）
+## 04.7.1 实机验收候选版（04.7 定向修订）
+
+依据 Windows 04.7 源码独立验收报告（269/269、有条件 GO），收口已确认的界面问题，不更改用户工作区、权限或登录环境。完整说明见 [04.7.1 验收修订](docs/MODEL-MANAGER-04.7.1.zh.md)。
+
+- 不支持模型覆盖的 CLI 不再显示无效的设置项或引导。
+- 模型管理名称、验证标记、输入交互、手动目录执行器路径变更及英文文案已修复。
+- Codex 目录失败显示固定诊断，区分 HOME 缺失、初始化、请求失败、超时；不自动改写 HOME 或认证配置。
+- 本地自动化 JS 248/248、Python 25/25；已在当前 Windows DSH 0.4.0-rc.1 实机安装验收：插件热重载 `applied` / `active`，Codex、OpenCode、Antigravity 目录刷新成功，WorkBuddy 手工登记界面正常。未发送真实模型推理请求；不支持 CLI 的实机提示及部分配置边界仍仅由自动化测试覆盖。
+
+## 04.7 模型管理中心 — 上一轮专项验收候选版
+
+从已验收的 04.6 源码发展，不替换工作区或已有 Bot。先看 [04.7 专项说明](docs/MODEL-MANAGER-04.7.zh.md)。
+
+- CLI 连接卡片新增「模型管理」：独立登记、编辑模型显示名称和用户确认费用，查看绑定关系，不切换默认模型。
+- Codex 目录使用 app-server 的 JSONL initialize / initialized / model/list，只读目录，不创建推理任务；真实 Windows CLI 协议适配仍须实测。
+- Antigravity 保留真实双空格行的友好名称；OpenCode 目录兼容不变。WorkBuddy 国内/国际版使用独立连接手动登记，不猜测接口。
+- 所有未验证的目录、账户可用性、服务端模型与费用保持诚实标注；手动登记不代表实测模型可用。
+- 自测：JS 244/244，Python 25/25；未测试 Windows DSH 实际前端与真实外部 CLI，不额外调用付费推理。
+
+## 04.6 模型管理修复 — 历史版本
+
+基于 04.5 model-fix5 原样合并，除版本及发布文档外不修改任何执行代码和测试。完整修订记录见 [fix2](docs/MODEL-FIX2.zh.md)、[fix3](docs/MODEL-FIX3.zh.md)、[fix4](docs/MODEL-FIX4.zh.md)、[fix5](docs/MODEL-FIX5.zh.md)。
+
+- 费用：明确费用配置优先于名称提示，保持显式未知；切换执行器路径时不继承旧费用覆盖。
+- 模型：区分配置、请求参数、CLI 启动报告、服务端实际模型；未知或异常 Codex 启动头不误报不一致；前端和持久化记录呈现可取得的证据。
+- 第五轮 Windows 独立验收报告：237 JS + 25 Python = 262/262；Codex 的 16 项旧反例全部通过，102 次 T5 子进程回执/落盘一致；主管结论 GO，P0-3 在本轮范围内关闭。主管沙箱 EPERM/junction 复跑限制及无 Windows symlink 权限分支仍需保留，不视为所有环境均已验证。
+- 此版仍需 DSH 0.4.0-rc.1 实际安装、现有群/连接和工作区迁移确认，以及真实 CLI 轻量测试。未调用额外付费 API。未知目录、实际模型身份及计费仍保留未知，不伪造；free-only 仅为群内委派策略，不是全入口费用保证。
+- 升级前退出 DSH 并备份实际 DSH_HOME（默认 %USERPROFILE%\.dsh），保留旧版安装来源和 D 盘工作区。优先受支持的同名插件更新路径；若必须卸载再安装，请先确认备份和回滚来源，绝不删除用户数据。安装后核对版本，各成员及工作区配置，再做受控实机验收。
+
+## 04.5 协作管理增强（历史版本）
 
 - **模型选择**：所有 CLI Bot 和 CLI 连接使用下拉选择，不再提供模型 ID 文本框。Bot 可沿用连接模型、明确使用 CLI 默认（不传模型参数）或选已发现型号。OpenCode 使用 `opencode models`、Antigravity 使用 `agy models`；支持缓存、刷新，保留历史配置但标为未验证。其余 CLI 目前没有本版本可靠的目录枚举适配，保留既有配置或默认，不编造型号。OpenCode 选中型号以 `opencode run --model provider/model ...` 传参。DSH 原生模型目录仍走宿主。
 - **费用标签**：免费、订阅、按量付费、未知。OpenCode 的 `opencode/*-free` ID 按免费目录命名标注；其他来源无可靠费用元数据时标未知。用户可在连接选定具体模型后确认价格类别；绑定具体 ID，不代表实时账单或额度。默认模型本身不保证免费。模型或路径改变时应重新核实。
@@ -51,7 +87,7 @@
 - **暂停/停止/恢复**：暂停新派工，已经开始的任务允许结束；停止尝试向正在运行的委派传递取消信号，并封闭该轮追加任务/返工；既有结果保留。恢复允许新派工，通过“继续未完成任务”草稿续做。没有进程冻结、断点自动恢复或文件回滚功能，CLI/宿主真实终止行为待实机验证。
 - **成员统计**：按已留存分工计算任务数、验收数、失败、阻塞、返工及累计执行时长；未提供真实 Token 与账单。统计仅基于本地已有记录，不作为模型能力排名。
 - **项目记忆**：手动保存最多4000字符的项目约定与经验，关联同一工作区的群共享；无关联工作区仅当前群使用。其内容进入新任务上下文，不做跨群自动吸收，不保存密钥。不会自动采纳成员建议。
-- **测试**：本次交付复核在 Windows 上使用随 DSH 的 Node v24.22.3 运行 JavaScript 221/221 通过，使用 Python 3.11.3 运行 24/24 通过。含 OpenCode 参数、费用标签、控制和停止信号、并发路径冲突、记忆、统计等专项模拟/本地文件测试；无创建符号链接权限的 Windows 环境会自动改用目录联接验证链接跳过逻辑。真实 Windows DSH、CLI 登录、模型目录可用性、在线模型、账单未实测；没有真实模型调用产生的费用。
+- **测试**：本地 JavaScript 221/221、Python 24/24，通过。含 OpenCode 参数、费用标签、控制和停止信号、并发路径冲突、记忆、统计等专项模拟/本地文件测试。真实 Windows DSH、CLI 登录、模型目录可用性、在线模型、账单未测试。没有真实模型调用产生的费用。
 
 ### 04.5 实机验收建议（先安装，后发送）
 

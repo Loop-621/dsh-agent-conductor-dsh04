@@ -393,11 +393,21 @@ test('bundle: Codex model metadata distinguishes explicit request and launch hea
   const { state, tool } = loadIndexTool()
   state.subprocess = fakeSubprocess(['I am another model'], { stderr: 'Reading additional input from stdin.\nOpenAI Codex v0.180.0\n--------\nworkdir: C:\\test\nmodel: example-runtime-model\nprovider: openai\n--------\nuser\nhello\n' })
   const args = { agent: 'codex', task: 'hello' }
-  const result = await tool.execute(args, EXEC, { connection: { model: 'example-request' } })
+  const records = []
+  const result = await tool.execute(args, EXEC, { connection: { model: 'example-request', configuredModel: 'configured-alias', configuredModelSource: 'bot-override', billingByModel: {'example-request':'metered'} }, onExecution: r=>records.push(r) })
+  assert.equal(records.at(-1).configuredModel,'configured-alias')
+  assert.equal(records.at(-1).requestedModel,'example-request')
+  assert.equal(records.at(-1).startupModel,'example-runtime-model')
+  assert.equal(records.at(-1).actualModel,null)
+  assert.equal(records.at(-1).modelVerificationStatus,'startup_mismatch')
+  assert.equal(records.at(-1).pricingType,'metered')
   assert.match(result, /模型参数：example-request/)
   assert.match(result, /启动报告模型：example-runtime-model/)
   state.subprocess = fakeSubprocess(['model: fake-model'])
-  const unknown = await tool.execute(args, EXEC, { connection: { model: '' } })
+  const unknown = await tool.execute(args, EXEC, { connection: { model: '' }, onExecution: r=>records.push(r) })
+  assert.equal(records.at(-1).requestedModel,null)
+  assert.equal(records.at(-1).startupModel,null)
+  assert.equal(records.at(-1).actualModel,null)
   assert.match(unknown, /CLI 默认（未传入模型参数）/)
   assert.match(unknown, /启动报告模型：未取得/)
 })
@@ -415,4 +425,208 @@ test('04.4 Codex scoped edit opt-in uses workspace-write without disabling appro
   assert.equal(records.at(-1).processStatus, 'done')
   await tool.execute(args, EXEC, { connection, cwd: '/test/project', codexEdit: true })
   assert.equal(state.subprocess.spec.argv.includes('--sandbox'), false)
+})
+
+
+test('Codex startup parser requires a complete versioned, closed header with a unique model field', () => {
+  const parse = text => indexModule.parseStartupModel('codex', text)
+  const header = 'OpenAI Codex v0.180.0\n--------\nworkdir: /tmp\nmodel: complete-model-name\nprovider: openai\n--------\n'
+  assert.equal(parse(header), 'complete-model-name')
+  assert.equal(parse(header.replace(/\n/g, '\r\n')), 'complete-model-name')
+  assert.equal(parse(header.replace('v0.180.0', 'v0.180.0-beta.1 (research preview)')), 'complete-model-name')
+  assert.equal(parse(header + 'Error:\nmodel: fake-model\n'), 'complete-model-name')
+  for (const bad of [
+    'OpenAI Codex warning: deprecated\nmodel: fake-model\n',
+    'OpenAI Codex v0.180.0\n--------\nmodel: complete-m',
+    'OpenAI Codex v0.180.0\n--------\nmodel: complete-model-name\n',
+    header.trimEnd(),
+    'OpenAI Codex v0.180.0\n--------\nworkdir: /tmp\n--------\nError:\nmodel: leaked-model\n',
+    'OpenAI Codex v0.180.0\nnot a separator\nmodel: fake-model\n--------\n',
+    header.replace('provider: openai', 'model: competing'),
+    header.replace('provider: openai', 'model: bad value'),
+    header.replace('provider: openai', 'user'),
+    'prefix\n'.repeat(20) + header,
+  ]) assert.equal(parse(bad), null, bad)
+  assert.equal(indexModule.parseStartupModel('workbuddy',header),null)
+})
+
+test('bundle: truncated or fake startup output never produces a persisted model mismatch', async () => {
+  const {state,tool}=loadIndexTool()
+  const header='OpenAI Codex v0.180.0\n--------\nworkdir: /tmp\nmodel: complete-model-name\nprovider: openai\n--------\n'
+  const cases = [
+    'x'.repeat(3935)+'\n'+header,
+    'OpenAI Codex v0.180.0\n--------\nmodel: complete-m',
+    'OpenAI Codex warning: deprecated\nmodel: fake-model\n',
+    'OpenAI Codex v0.180.0\n--------\nworkdir: /tmp\n--------\nError:\nmodel: leaked-model\n',
+  ]
+  for (const stderr of cases) {
+    state.subprocess=fakeSubprocess(['answer'],{stderr})
+    const records=[]
+    const result=await tool.execute({agent:'codex',task:'hello'},EXEC,{connection:{model:'complete-model-name'},onExecution:r=>records.push(r)})
+    assert.equal(records.at(-1).startupModel,null)
+    assert.equal(records.at(-1).modelVerificationStatus,'requested_unverified')
+    assert.equal(records.at(-1).actualModel,null)
+    assert.match(result,/启动报告模型：未取得/)
+  }
+  state.subprocess=fakeSubprocess(['answer'],{stderr:header+'x'.repeat(5000)})
+  const records=[]
+  await tool.execute({agent:'codex',task:'hello'},EXEC,{connection:{model:'complete-model-name'},onExecution:r=>records.push(r)})
+  assert.equal(records.at(-1).startupModel,'complete-model-name')
+  assert.equal(records.at(-1).modelVerificationStatus,'startup_reported')
+})
+
+test('bundle: model option supplied by direct dispatch environment has an honest configuration source', async t => {
+  const old=process.env.CONDUCTOR_CODEX_MODEL
+  t.after(()=>{if(old===undefined)delete process.env.CONDUCTOR_CODEX_MODEL;else process.env.CONDUCTOR_CODEX_MODEL=old})
+  process.env.CONDUCTOR_CODEX_MODEL='env-model'
+  const {state,tool}=loadIndexTool()
+  state.subprocess=fakeSubprocess(['done'])
+  const records=[]
+  await tool.execute({agent:'codex',task:'hello'},EXEC,{onExecution:r=>records.push(r)})
+  assert.equal(records.at(-1).configuredModel,'env-model')
+  assert.equal(records.at(-1).configuredModelSource,'environment')
+  assert.equal(records.at(-1).requestedModel,'env-model')
+  assert.equal(records.at(-1).startupModel,null)
+})
+
+
+test('Codex startup evidence accepts only an unquoted initial header or the exact known stdin notice', () => {
+  const parse = text => indexModule.parseStartupModel('codex', text)
+  const header = 'OpenAI Codex v0.180.0\n--------\nworkdir: /tmp\nmodel: complete-model-name\nprovider: openai\napproval: on-request\nsandbox: workspace-write\nreasoning effort: high\nreasoning summaries: auto\nsession id: abc-123\n--------\n'
+  const notice = 'Reading additional input from stdin.\n'
+  assert.equal(parse(header), 'complete-model-name')
+  assert.equal(parse(notice + header), 'complete-model-name')
+  assert.equal(parse((notice + header).replace(/\n/g, '\r\n')), 'complete-model-name')
+  assert.equal(parse(header.replace('v0.180.0', 'v0.180.0-beta.1+build.2 (research preview)')), 'complete-model-name')
+  const prefixes = ['Warning: replay of previous startup follows\n', 'Error: replay of previous startup follows\n',
+    'Other CLI v1.2.3\n', 'WARN\n--------\n', 'diagnostic\n', '\n', '\t', ' ',
+    notice + 'warning\n', 'error\n' + notice, notice + notice, '\ufeff', '\u001b[33m', 'user\n']
+  for (const prefix of prefixes) {
+    assert.equal(parse(prefix + header),null,JSON.stringify(prefix))
+    assert.equal(parse((prefix + header).replace(/\n/g,'\r\n')),null,JSON.stringify(prefix))
+  }
+  const quoted = header.split('\n').map(line => '  '+line).join('\n')
+  assert.equal(parse('Error: quoted\n'+quoted),null)
+  assert.equal(parse(quoted),null)
+  for (const field of ['model : bogus','MODEL : bogus','model\t: bogus','MODEL: bogus','model: complete-model-name',
+    'model name: bogus','model id: bogus','Warning: stale','provider: duplicate',' model: bogus','model\u00a0: bogus']) {
+    assert.equal(parse(header.replace('approval: on-request',field)),null,field)
+  }
+  // Closing the header inside the bounded prefix is sufficient, even if log
+  // data follows. A fully shaped quoted later header cannot replace it.
+  assert.equal(parse(header+'Error:\n'+header.replace('complete-model-name','stale-model')), 'complete-model-name')
+})
+
+test('Codex startup header at exact stderr cap is accepted only if closing line is complete', async () => {
+  const {state,tool}=loadIndexTool()
+  const head='OpenAI Codex v0.180.0\n--------\nworkdir: '
+  const end='\nmodel: complete-model-name\nprovider: openai\n--------\n'
+  const input=head+'x'.repeat(4000-head.length-end.length)+end
+  assert.equal(input.length,4000)
+  for (const [stderr, expected] of [[input+'later diagnostic', 'complete-model-name'],
+    [input.replace('workdir: ', 'workdir: x'),null],
+    [input.slice(0,-1),null]]) {
+    state.subprocess=fakeSubprocess(['answer'],{stderr})
+    const records=[]
+    await tool.execute({agent:'codex',task:'hello'},EXEC,{connection:{model:'complete-model-name'},onExecution:r=>records.push(r)})
+    assert.equal(records.at(-1).startupModel,expected)
+    assert.equal(records.at(-1).modelVerificationStatus,expected ? 'startup_reported' : 'requested_unverified')
+  }
+})
+
+test('replayed startup headers in failed and successful CLI logs never become saved model evidence', async () => {
+  const {state,tool}=loadIndexTool()
+  const header='OpenAI Codex v0.180.0\n--------\nworkdir: /tmp\nmodel: stale-model\nprovider: openai\n--------\n'
+  const cases = [
+    'Error: replay of previous startup follows\n'+header,
+    'Warning: replay of previous startup follows\n'+header,
+    'Other CLI v1.2.3\n'+header,
+    'Error: replay follows\n'+header.split('\n').map(line=>'  '+line).join('\n'),
+    'Warning:\n--------\n'+header,
+    header.replace('provider: openai','model : bogus'),
+  ]
+  for (const stderr of cases) for(const exitCode of [0,1]) {
+    state.subprocess=fakeSubprocess(['answer'],{stderr,exitCode})
+    const records=[]
+    const execute=tool.execute({agent:'codex',task:'hello'},EXEC,{connection:{model:'complete-model-name'},onExecution:r=>records.push(r)})
+    if (exitCode===0) assert.match(await execute,/启动报告模型：未取得/)
+    else await assert.rejects(execute,/退出码 1/)
+    const receipt=records.at(-1)
+    assert.equal(receipt.exitCode,exitCode)
+    assert.equal(receipt.startupModel,null)
+    assert.equal(receipt.actualModel,null)
+    assert.equal(receipt.modelVerificationStatus,'requested_unverified')
+    const persisted=JSON.parse(readFileSync(join(testHome,'conductor-crew.json'),'utf8')).history.find(r=>r.id===receipt.runId)
+    assert.equal(persisted.modelMetadata.startupModel,null)
+    assert.equal(persisted.modelMetadata.actualModel,null)
+    assert.equal(persisted.modelMetadata.modelVerificationStatus,'requested_unverified')
+  }
+})
+
+
+test('Codex startup evidence rejects Unicode controls, invisible characters and abnormal spacing before parsing every field', () => {
+  const parse = text => indexModule.parseStartupModel('codex', text)
+  const model = 'requested-model'
+  const header = 'OpenAI Codex v0.180.0\n--------\nworkdir: D:\\研发资料\\设计 café 工程\nmodel: '+model+'\nprovider: openai\napproval: on-request\nsandbox: workspace-write\nreasoning effort: high\nreasoning summaries: auto\nsession id: abc-123\n--------\n'
+  assert.equal(parse(header),model)
+  assert.equal(parse(header.replace(/\n/g,'\r\n')),model)
+  assert.equal(parse(header.replace('model: '+model,'model:  '+model+'  ')),model)
+  assert.equal(parse(header+'Error: '+String.fromCodePoint(0xfeff)),model)
+  // Enumerate all C0/C1 controls, Unicode format characters, non-ASCII
+  // whitespace/separators and default-ignorable code points in the runtime's
+  // Unicode table, plus representative private/unassigned/surrogate cases.
+  const rejected = new Set([0xfffd,0xe000,0xf8ff,0xf0000,0x10fffd,0x378,0xfffe,0x10ffff,0xd800,0xdfff])
+  const abnormal = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|[^\S ]/u
+  for(let cp=0; cp<=0x10ffff;cp++) if(abnormal.test(String.fromCodePoint(cp))) rejected.add(cp)
+  for(const cp of rejected){
+    const ch=String.fromCodePoint(cp)
+    // CR/LF are legal line delimiters, but injected inside tokens must fail.
+    // CR immediately before the existing LF is indistinguishable from CRLF.
+    const suffix='U+'+cp.toString(16)
+    assert.equal(parse(header.replace('model: '+model,'model: '+ch+model)),null,suffix+' before model')
+    assert.equal(parse(header.replace('provider: openai','provider: open'+ch+'ai')),null,suffix+' inside provider')
+    if(cp!==13 && cp!==10) assert.equal(parse(header.replace('model: '+model,'model: '+model+ch)),null,suffix+' after model')
+    assert.equal(parse(header.replace('OpenAI Codex','OpenAI'+ch+' Codex')),null,suffix+' banner')
+  }
+  for(const field of ['workdir','approval','sandbox','reasoning effort','reasoning summaries','session id']){
+    assert.equal(parse(header.replace(field+': ',field+': \ufeff')),null,field)
+  }
+  assert.equal(parse(header.replace('v0.180.0\n','v0.180.0\u2028\n')),null)
+  assert.equal(parse(header.replace('model: ','model:\t')),null)
+})
+
+test('Unicode-tainted CLI startup blocks never produce mismatch in successful or failed execution and persisted receipts', async () => {
+  const {state,tool}=loadIndexTool()
+  const header='OpenAI Codex v0.180.0\n--------\nworkdir: D:\\设计\nmodel: stale-model\nprovider: openai\n--------\n'
+  const cases=[
+    header.replace('stale-model','\ufeffstale-model'),
+    header.replace('stale-model','stale-model\ufeff'),
+    header.replace('openai','open\u0085ai'),
+    header.replace('openai','open\u009bai'),
+    header.replace('stale-model','stale-model\u2028'),
+    header.replace('openai','open\u2028ai'),
+    header.replace('stale-model','stale-model\u2029'),
+    header.replace('openai','open\u202eai'),
+    header.replace('openai','open\u200bai'),
+    header.replace('openai','open\u00a0ai'),
+    header.replace('openai','open\ufffdai'),
+    header.replace('openai','open\u034fai'),
+    header.replace('v0.180.0','v0.180.0\u2028'),
+  ]
+  for(const stderr of cases) for(const exitCode of [0,1]){
+    state.subprocess=fakeSubprocess(['answer'],{stderr,exitCode})
+    const records=[]
+    const execute=tool.execute({agent:'codex',task:'hello'},EXEC,{connection:{model:'requested-model'},onExecution:r=>records.push(r)})
+    if(exitCode===0) assert.match(await execute,/启动报告模型：未取得/)
+    else await assert.rejects(execute,/退出码 1/)
+    const receipt=records.at(-1)
+    assert.equal(receipt.exitCode,exitCode)
+    assert.equal(receipt.startupModel,null)
+    assert.equal(receipt.actualModel,null)
+    assert.equal(receipt.modelVerificationStatus,'requested_unverified')
+    const persisted=JSON.parse(readFileSync(join(testHome,'conductor-crew.json'),'utf8')).history.find(r=>r.id===receipt.runId)
+    assert.equal(persisted.modelMetadata.startupModel,null)
+    assert.equal(persisted.modelMetadata.actualModel,null)
+    assert.equal(persisted.modelMetadata.modelVerificationStatus,'requested_unverified')
+  }
 })

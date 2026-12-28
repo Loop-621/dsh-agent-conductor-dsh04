@@ -12,9 +12,10 @@ const AGENTS = [
   { id: 'workbuddy', name: 'WorkBuddy' },
 ]
 
-function createHarness(t, { onLead, onMember, onCli, probeModels } = {}) {
+function createHarness(t, { onLead, onMember, onCli, probeModels, seed } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'conductor-antigravity-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
+  if (seed) writeFileSync(join(dir, 'groups.json'), JSON.stringify(seed))
   const sessions = new Map()
   let native
   const controller = () => ({
@@ -1125,4 +1126,96 @@ test('native: WorkBuddy grants are per room and per member; model overrides work
   seen.length = 0
   await sendGroupMessage(native, room.id, '目录被更换', 'r5')
   assert.ok(seen.length === 2 && seen.every(r => !r.workbuddyEdit))
+})
+
+
+test('CLI editor saves explicit unknown separately from automatic and preserves paid overrides', async t => {
+  const {native} = createHarness(t)
+  const input={agentId:'codex',model:'gpt-test',billing:'unknown',billingExplicit:true}
+  let {connection}=await native.command('cli-save',input)
+  assert.equal(connection.billingExplicitByModel['gpt-test'],true)
+  ;({connection}=await native.command('cli-save',{...input,id:connection.id,billing:'auto',billingExplicit:false}))
+  assert.equal(Object.hasOwn(connection.billingByModel,'gpt-test'),false)
+  assert.equal(Object.hasOwn(connection.billingExplicitByModel,'gpt-test'),false)
+  ;({connection}=await native.command('cli-save',{...input,id:connection.id,billing:'metered'}))
+  assert.equal(connection.billingByModel['gpt-test'],'metered')
+})
+
+
+test('cli-save does not carry old fees across executable paths unless the user supplies a new choice', async t => {
+  const {native}=createHarness(t)
+  const input={agentId:'codex',model:'test-model',executable:join(tmpdir(),'old-codex.exe')}
+  let {connection}=await native.command('cli-save',{...input,billing:'metered'})
+  assert.equal(connection.billing,'metered')
+  const id=connection.id
+  ;({connection}=await native.command('cli-save',{...input,id,executable:join(tmpdir(),'new-codex.exe')}))
+  assert.equal(connection.billing,'unknown')
+  assert.deepEqual(connection.billingByModel,{})
+  assert.deepEqual(connection.billingExplicitByModel,{})
+  ;({connection}=await native.command('cli-save',{...input,id,executable:join(tmpdir(),'new-codex.exe'),billing:'subscription'}))
+  assert.equal(connection.billing,'subscription')
+})
+
+test('cli-save migrates legacy top-level fees into per-model history, survives switching back and reload', async t => {
+  const model='legacy-model'
+  const seed={bots:[],rooms:[],projects:{},cliConnections:[{id:'legacy',agentId:'codex',model,billingModel:model,billing:'metered',executable:'',timeoutMinutes:30}]}
+  const {native,dir}=createHarness(t,{seed})
+  let {connection}=await native.command('cli-save',{id:'legacy',agentId:'codex',model:'other-model',billing:'auto'})
+  assert.equal(connection.billingByModel[model],'metered')
+  assert.equal(connection.billing,'unknown')
+  const saved=JSON.parse(readFileSync(join(dir,'groups.json'),'utf8'))
+  const {native:reloaded}=createHarness(t,{seed:saved})
+  ;({connection}=await reloaded.command('cli-save',{id:'legacy',agentId:'codex',model}))
+  assert.equal(connection.billing,'metered')
+  assert.equal(connection.billingByModel[model],'metered')
+  // Explicit unknown stays explicit across switches and omitted billing.
+  ;({connection}=await reloaded.command('cli-save',{id:'legacy',agentId:'codex',model,billing:'unknown',billingExplicit:true}))
+  await reloaded.command('cli-save',{id:'legacy',agentId:'codex',model:'other-model',billing:'auto'})
+  ;({connection}=await reloaded.command('cli-save',{id:'legacy',agentId:'codex',model}))
+  assert.equal(connection.billingExplicitByModel[model],true)
+  assert.equal(connection.billing,'unknown')
+})
+
+test('model manager registers unverified model IDs and per-model fee without changing defaults, then persists and supports Bot selection', async t => {
+  const {native,dir}=createHarness(t)
+  let {connection}=await native.command('cli-save',{agentId:'workbuddy',name:'International',model:'hy-default',billing:'subscription'})
+  const id=connection.id
+  const input={connectionId:id,executable:'',model:'hy-custom',label:'Custom model',billing:'unknown'}
+  ;({connection}=await native.command('cli-model-save',input))
+  assert.equal(connection.model,'hy-default')
+  assert.equal(connection.billing,'subscription')
+  assert.equal(connection.billingByModel['hy-custom'],'unknown')
+  assert.equal(connection.billingExplicitByModel['hy-custom'],true)
+  assert.deepEqual(connection.manualModels,[{id:'hy-custom',label:'Custom model'}])
+  const {bot}=await native.command('bot',{kind:'cli',connectionId:id,cliModel:'hy-custom',catalogSelection:true,nickname:'Custom'})
+  assert.equal(bot.cliModel,'hy-custom')
+  await assert.rejects(native.command('cli-model-remove',input),/仍被/)
+  await assert.rejects(native.command('cli-model-save',{...input,model:'--model exploit'}),/模型须/)
+  await assert.rejects(native.command('cli-model-save',{...input,executable:join(tmpdir(),'changed.exe')}),/路径已变更/)
+  const snapshot=JSON.parse(readFileSync(join(dir,'groups.json'),'utf8'))
+  assert.deepEqual(snapshot.cliConnections[0].manualModels,connection.manualModels)
+  const reloaded=createHarness(t,{seed:snapshot}).native
+  const persisted=(await reloaded.command('list')).connections[0]
+  assert.deepEqual(persisted.manualModels,connection.manualModels)
+  ;({connection}=await reloaded.command('cli-save',{id,agentId:'workbuddy',name:'International',model:'hy-custom',catalogSelection:true,billing:'auto'}))
+  assert.equal(connection.model,'hy-custom')
+  assert.equal(connection.billingExplicitByModel['hy-custom'],undefined)
+  ;({connection}=await reloaded.command('cli-save',{id,agentId:'workbuddy',model:'hy-default',executable:join(tmpdir(),'other.exe')}))
+  assert.deepEqual(connection.manualModels,[])
+  assert.deepEqual(connection.billingByModel,{})
+})
+
+test('model manager updates independent model fees, preserves legacy confirmation, and refuses removal of active default', async t => {
+  const {native}=createHarness(t,{seed:{bots:[],rooms:[],cliConnections:[{id:'legacy',agentId:'codex',name:'legacy',model:'old-model',billingModel:'old-model',billing:'metered'}]}})
+  const common={connectionId:'legacy',executable:''}
+  let {connection}=await native.command('cli-model-save',{...common,model:'new-model',label:'New',billing:'subscription'})
+  assert.equal(connection.model,'old-model')
+  assert.deepEqual(connection.billingByModel,{'old-model':'metered','new-model':'subscription'})
+  ;({connection}=await native.command('cli-model-save',{...common,model:'old-model',billing:'auto'}))
+  assert.equal(connection.billing,'unknown')
+  assert.equal(connection.billingByModel['old-model'],undefined)
+  await assert.rejects(native.command('cli-model-remove',{...common,model:'old-model'}),/仍被/)
+  ;({connection}=await native.command('cli-model-remove',{...common,model:'new-model'}))
+  assert.equal(connection.manualModels.some(m=>m.id==='new-model'),false)
+  assert.equal(connection.billingByModel['new-model'],'subscription')
 })

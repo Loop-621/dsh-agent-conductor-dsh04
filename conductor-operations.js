@@ -2,12 +2,25 @@ import { readdirSync, lstatSync, realpathSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
 export const BILLING_LABELS = Object.freeze({ free: '免费', subscription: '订阅', metered: '按量付费', unknown: '未知' })
+export function resolveModelBilling(agentId, model, connection) {
+  if (!model) return { pricingType: 'unknown', pricingSource: null }
+  const valid = value => ['free', 'subscription', 'metered'].includes(value)
+  const map = connection?.billingByModel || {}
+  const explicit = connection?.billingExplicitByModel || {}
+  if (Object.hasOwn(map, model)) {
+    if (valid(map[model]) || (map[model] === 'unknown' && Object.hasOwn(explicit, model) && explicit[model] === true))
+      return { pricingType: map[model], pricingSource: 'user-config' }
+    // Legacy unknown meant automatic, not an explicit override.
+  }
+  if (connection?.billingModel === model && valid(connection.billing)) {
+    return { pricingType: connection.billing, pricingSource: 'user-config' }
+  }
+  if (agentId === 'opencode' && /^opencode\/[a-z0-9._-]+-free$/i.test(model))
+    return { pricingType: 'free', pricingSource: 'opencode-id-hint' }
+  return { pricingType: 'unknown', pricingSource: null }
+}
 export function modelBilling(agentId, model, connection) {
-  if (!model) return 'unknown'
-  // OpenCode's provider-qualified free identifiers, not arbitrary providers' names.
-  if (agentId === 'opencode' && /^opencode\/[a-z0-9._-]+-free$/i.test(model)) return 'free'
-  if (Object.hasOwn(connection?.billingByModel || {}, model) && Object.hasOwn(BILLING_LABELS, connection.billingByModel[model])) return connection.billingByModel[model]
-  return connection?.billingModel === model && Object.hasOwn(BILLING_LABELS, connection.billing) ? connection.billing : 'unknown'
+  return resolveModelBilling(agentId, model, connection).pricingType
 }
 export function parseOpenCodeModels(stdout) {
   return [...new Set(String(stdout ?? '').replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '').split(/\r?\n/).map(s => s.trim())

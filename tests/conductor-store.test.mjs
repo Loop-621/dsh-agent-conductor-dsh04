@@ -202,3 +202,29 @@ test('timed-out runs retain bounded stdout and stderr tails after restart', () =
   assert.equal(detail.stderrTail, 'y'.repeat(4000 - 12) + 'last warning')
   assert.deepEqual(detail.argv, [])
 })
+
+
+test('model receipt survives finish and JSON history reload without inferring actual model', () => {
+  const store = createRunStore()
+  const run = store.begin({task:'test',modelMetadata:{configuredModel:'a',requestedModel:'b'}})
+  store.finish(run.id,'done',{modelMetadata:{configuredModel:'a',requestedModel:'b',startupModel:'c',actualModel:null,modelVerificationStatus:'startup_mismatch',pricingType:'metered',pricingSource:'user-config'}})
+  const restored = createRunStore({history:JSON.parse(JSON.stringify(store.exportHistory()))})
+  const metadata = restored.detail(run.id).run.modelMetadata
+  assert.equal(metadata.configuredModel,'a')
+  assert.equal(metadata.requestedModel,'b')
+  assert.equal(metadata.startupModel,'c')
+  assert.equal(metadata.actualModel,null)
+  assert.equal(metadata.pricingType,'metered')
+  assert.equal(metadata.modelVerificationStatus,'startup_mismatch')
+})
+
+
+test('invalid array model metadata does not turn into an all-unknown receipt', () => {
+  const store=createRunStore()
+  const run=store.begin({task:'test',modelMetadata:[]})
+  store.finish(run.id,'done')
+  assert.equal(Object.hasOwn(store.detail(run.id).run,'modelMetadata'),false)
+  const old=store.exportHistory().map(record=>({...record,modelMetadata:[]}))
+  const restored=createRunStore({history:old})
+  assert.equal(Object.hasOwn(restored.detail(run.id).run,'modelMetadata'),false)
+})

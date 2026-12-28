@@ -48,6 +48,25 @@ window.__ModuleLoader__.load({
     }
 
     const GROUP_EN = {
+      "此 CLI 的模型由 CLI 自身配置，指挥官不覆盖。": "This CLI manages its own model; Commander does not override it.",
+      "路径已更改，默认模型已重置。保存连接后可重新登记模型。": "Path changed. The default model was reset. Register models again after saving the connection.",
+      "自动（未确认）": "Automatic (unconfirmed)",
+      "清空": "Clear",
+      "此 CLI 不支持模型管理": "Model management is not supported for this CLI.",
+      "连接路径已变更，请重新打开模型管理": "Connection path changed. Reopen Model manager.",
+      "模型须为 CLI 显示的有效 ID": "Enter a valid model ID as reported by the CLI.",
+      "请选择有效费用类型": "Choose a valid fee type.",
+      "模型名称无效": "Invalid model name.",
+      "每个连接最多保存100个模型": "Up to 100 models per connection.",
+      "费用记录已达100项，请先清理旧记录": "Fee record limit reached. Clear older fee records first.",
+      "连接已变更，请重新打开模型管理": "Connection changed. Reopen Model manager.",
+      "模型仍被连接或 Bot 使用，不能移除": "The model is in use by a connection or Bot and cannot be removed.",
+      "Codex 模型目录不可用，请检查 CLI 版本或手动登记模型": "Codex catalog unavailable. Check the CLI version or register models manually.",
+      "Codex 无法定位用户主目录，请在正常用户会话中检查目录探测或手动登记模型": "Codex cannot locate the user home directory. Check catalog discovery in the normal user session or register models manually.",
+      "Codex 模型目录请求超时，可稍后刷新或手动登记模型": "Codex catalog request timed out. Refresh later or register manually.",
+      "Codex app-server 初始化失败，请检查 CLI 版本或手动登记模型": "Codex app-server initialization failed. Check the CLI version or register manually.",
+      "Codex model/list 请求失败，可稍后刷新或手动登记模型": "Codex model/list failed. Refresh later or register manually.",
+
       "点选成员，将提及插入当前草稿。": "Choose a member to add a mention to the draft.",
       "新建": "New",
       "展开指挥官": "Expand Commander",
@@ -676,6 +695,34 @@ window.__ModuleLoader__.load({
       },
       en: {
         ...GROUP_EN,
+        '费用未知': 'Fee unknown',
+        '缓存目录': 'Cached catalog',
+        '最近读取': 'Last fetched',
+        '模型管理': 'Model manager',
+        '编辑模型': 'Edit model',
+        '移除登记': 'Remove registration',
+        '保存模型': 'Save model',
+        '模型 ID（手动登记）': 'Model ID (manual registration)',
+        '模型显示名称（可选）': 'Display name (optional)',
+        '当前模型费用（由你确认）': 'Model fee type (user confirmed)',
+        'CLI 模型目录': 'CLI catalog',
+        '按连接登记模型、名称和费用，不改变连接默认模型或 Bot。目录与费用分类不代表账号可用额度。': 'Register models, names and fee types for this connection without changing defaults or Bots. Catalog and fee labels do not verify entitlement.',
+        '当前 CLI 未提供已验证的自动目录，请手动登记实际模型 ID。': 'No verified automatic catalog for this CLI; register its actual model ID manually.',
+        '此 CLI 暂无可靠模型枚举接口，可在 CLI 连接的模型管理中手动登记。': 'Register models manually in the connection model manager.',
+        '配置模型': 'Configured model',
+        '请求模型': 'Requested model',
+        'CLI 启动报告模型': 'CLI startup model',
+        '服务端实际模型': 'Actual server model',
+        '费用分类（非实际账单）': 'Pricing category (not actual charges)',
+        'Bot 模型覆盖': 'Bot override',
+        '连接默认模型': 'Connection default',
+        'CLI 默认模型': 'CLI default',
+        '环境变量配置': 'Environment variable',
+        '名称提示，未核实': 'Name hint, unverified',
+        '用户配置': 'User configuration',
+        '（名称提示）': ' (name hint)',
+        '请求模型与启动报告不一致': 'Requested model differs from startup report',
+        '实际 Token/费用未取得': 'Actual tokens/charges unavailable',
         panel: 'Commander · Chats & Bots',
         'nav.bots': 'Bots',
         title: 'Big Fat Fish Commander',
@@ -898,7 +945,8 @@ window.__ModuleLoader__.load({
 .dshc-bot-pick:disabled {opacity:.55;cursor:default}
 .dshc-picked,.dshc-lead-tag {flex:none;font-size:11px}
 .dshc-lead-tag {padding:2px 6px;border-radius:5px}
-.dshc-dialog {box-sizing:border-box;width:min(480px,calc(100% - 24px));max-height:calc(100dvh - 36px);padding:16px 20px 20px;background:var(--group-sheet);border:1px solid var(--group-line);border-radius:16px;box-shadow:0 20px 64px #0004}
+.dshc-dialog {overflow:auto;box-sizing:border-box;width:min(480px,calc(100% - 24px));max-height:calc(100dvh - 36px);padding:16px 20px 20px;background:var(--group-sheet);border:1px solid var(--group-line);border-radius:16px;box-shadow:0 20px 64px #0004}
+.dshc-cli-connection-hero {flex-wrap:wrap}
 .dshc-dialog::backdrop {background:#1219225c}
 .dshc-dialog .dshc-dialog-head h2,.dshc-room-details-head h2 {font-size:17px;line-height:1.35;margin:0}
 .dshc-dialog-head {margin-bottom:14px}
@@ -1745,6 +1793,21 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
           : h('span', { className: 'dshc-logtime' }, formatAgo(event.at, nowMs)))
     }
 
+    function modelReceipt(metadata) {
+      if (!metadata) return null
+      const rows = [
+        ['配置模型', metadata.configuredModel, ({ 'bot-override': t('Bot 模型覆盖'), 'connection-default': t('连接默认模型'), 'cli-default': t('CLI 默认模型'), environment: t('环境变量配置') })[metadata.configuredModelSource] || null],
+        ['请求模型', metadata.requestedModel],
+        ['CLI 启动报告模型', metadata.startupModel],
+        ['服务端实际模型', metadata.actualModel],
+        ['费用分类（非实际账单）', feeLabel(metadata.pricingType), metadata.pricingSource === 'opencode-id-hint' ? t('名称提示，未核实') : metadata.pricingSource === 'user-config' ? t('用户配置') : null],
+      ]
+      return h('div', { className: 'dshc-block' }, ...rows.map(([label, value, source]) =>
+        h('p', { key: label }, h('strong', null, t(label)), '：', value || t('未知'), source ? ' · ' + source : '')),
+        metadata.modelVerificationStatus === 'startup_mismatch' && h('p', null, t('请求模型与启动报告不一致')),
+        h('small', null, t('实际 Token/费用未取得')))
+    }
+
     function DetailDrawer({ open, run, error, busyId, onClose, onCancel }) {
       if (!open) return null
       return h('div', { className: 'dshc-mask', onClick: onClose },
@@ -1767,6 +1830,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
                   h('dt', null, t('meta.output')), h('dd', null, `${(run.outputChars ?? 0).toLocaleString()} ${t('meta.chars')}`),
                   run.exitCode === null ? null : h('dt', null, t('meta.exit')),
                   run.exitCode === null ? null : h('dd', null, String(run.exitCode))),
+                modelReceipt(run.modelMetadata),
                 h('div', { className: 'dshc-block' },
                   h('h4', null, t('detail.task')),
                   h('p', { className: 'dshc-taskquote' }, run.taskPreview || t('detail.none'))),
@@ -1882,12 +1946,68 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
     const workspaceLabel = workspace => workspace?.title === 'default-workspace' ? t('默认工作区') : workspace?.title || workspace?.path
     const option = (value, label) => h('option', { key: value, value }, label)
     const feeLabel = fee => t(({ free: '免费', subscription: '订阅', metered: '按量付费', unknown: '未知' })[fee] || '未知')
-    const modelFee = (item, connection) => item.billing === 'free' || (connection?.agentId === 'opencode' && /^opencode\/[a-z0-9._-]+-free$/i.test(item.id || '')) ? 'free' : connection?.billingByModel?.[item.id] || (connection?.billingModel === item.id ? connection.billing : item.billing)
+    function resolveModelBilling(agentId, model, connection) {
+      if (!model) return { pricingType: 'unknown', pricingSource: null }
+      const valid = value => ['free', 'subscription', 'metered'].includes(value)
+      const map = connection?.billingByModel || {}
+      const explicit = connection?.billingExplicitByModel || {}
+      if (Object.hasOwn(map, model)) {
+        if (valid(map[model]) || (map[model] === 'unknown' && Object.hasOwn(explicit, model) && explicit[model] === true))
+          return { pricingType: map[model], pricingSource: 'user-config' }
+        // Legacy unknown meant automatic, not an explicit override.
+      }
+      if (connection?.billingModel === model && valid(connection.billing)) {
+        return { pricingType: connection.billing, pricingSource: 'user-config' }
+      }
+      if (agentId === 'opencode' && /^opencode\/[a-z0-9._-]+-free$/i.test(model))
+        return { pricingType: 'free', pricingSource: 'opencode-id-hint' }
+      return { pricingType: 'unknown', pricingSource: null }
+    }
+    const modelFee = (item, connection) => resolveModelBilling(connection?.agentId, item.id, connection).pricingType
+    const modelFeeText = (item, connection) => (modelFee(item, connection) === 'unknown' ? t('费用未知') : feeLabel(modelFee(item, connection))) + (resolveModelBilling(connection?.agentId, item.id, connection).pricingSource === 'opencode-id-hint' ? t('（名称提示）') : '')
+    const storedBilling = (connection, model) => {
+      const resolved = resolveModelBilling(connection?.agentId, model, connection)
+      return resolved.pricingSource === 'user-config' ? resolved.pricingType : 'auto'
+    }
+    // Preserve the previous legacy top-level user fee in the draft options,
+    // just as cli-save migrates it on disk. Changed executables inherit nothing.
+    const draftBilling = (editor, pathChanged, agentId, model, billing) => {
+      const base = pathChanged ? {} : editor
+      const map = Object.assign(Object.create(null), base.billingByModel)
+      const explicit = Object.assign(Object.create(null), base.billingExplicitByModel)
+      const previous = base.billingModel
+      const oldFee = storedBilling(base, previous)
+      if (previous && oldFee !== 'auto') map[previous] = oldFee
+      if (model) {
+        map[model] = billing
+        explicit[model] = billing === 'unknown'
+      }
+      return { ...base, agentId, billingModel: model, billing, billingByModel: map, billingExplicitByModel: explicit }
+    }
     const modelOptions = (items, current, connection) => [
-      ...items.map(item => option(item.id, (item.label || item.id) + ' · ' + feeLabel(modelFee(item, connection)))),
+      ...items.map(item => option(item.id, (item.label && item.label !== item.id ? item.label + ' (' + item.id + ')' : item.id) + ' · ' + modelFeeText(item, connection) + (item.saved ? ' · ' + t('已保存/未验证') : ''))),
       ...(current && current !== '__cli_default__' && !items.some(item => item.id === current)
-        ? [option(current, current + ' · ' + feeLabel(modelFee({ id: current }, connection)) + ' · ' + t('已保存/未验证'))] : []),
+        ? [option(current, current + ' · ' + modelFeeText({ id: current }, connection) + ' · ' + t('已保存/未验证'))] : []),
     ]
+    const supportsModelManager = id => ['codex','gemini','antigravity','workbuddy','opencode'].includes(id)
+    const savedCliModels = (connection, bots = []) => {
+      const records = new Map()
+      const add = (id, label = '') => { if (id && !records.has(id)) records.set(id, { id, label: label || id, saved: true }) }
+      for (const item of connection?.manualModels || []) add(item.id, item.label)
+      add(connection?.model)
+      for (const bot of bots) if (bot.connectionId === connection?.id) add(bot.cliModel)
+      return [...records.values()]
+    }
+    const combinedCliModels = (live, saved) => {
+      const records = new Map(live.map(item => [item.id, item]))
+      for (const item of saved) {
+        // User alias may supplement a known CLI identifier; source remains live/cache.
+        if (records.has(item.id)) {
+          if (item.label !== item.id) records.set(item.id, { ...records.get(item.id), label: item.label })
+        } else records.set(item.id, item)
+      }
+      return [...records.values()]
+    }
     const roomChanges = new Set()
 
     // Shared by the CLI connection editor and the CLI Bot form. Only agents
@@ -1915,10 +2035,10 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
             const failed = !result || result.ok === false
             const fallback = t('未能自动获取模型列表，可保留默认或稍后刷新')
             const reason = failed
-              ? (typeof result?.error === 'string' && result.error ? `${result.error} · ${t('可保留默认或稍后刷新')}` : fallback)
+              ? (typeof result?.error === 'string' && result.error ? `${translateDeliveryMessage(result.error)} · ${t('可保留默认或稍后刷新')}` : fallback)
               : ''
             return { ...base, scope, models: failed ? base.models : Array.isArray(result.models) ? result.models : [],
-              loading: false, loaded: true, error: reason }
+              loading: false, loaded: true, error: reason, source: failed ? base.source : result.source, fetchedAt: failed ? base.fetchedAt : result.fetchedAt }
           })
         } catch (error) {
           if (requestRef.current !== request) return
@@ -2250,17 +2370,18 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
                 setEffortNotice(false)
               } },
                 option('', t('选择已保存的连接')), ...connections.map(c => option(c.id, c.name)))),
-              connection && h(React.Fragment, null,
+              connection && supportsModelManager(connection.agentId) && h(React.Fragment, null,
                 h('label', null, t('模型选择'),
                   h('select', { name: 'cliModel', value: cliModelSelectValue, onChange: e => updateCliModel(e.target.value) },
-                    option('', t('沿用连接默认') + (connection.model ? ' (' + connection.model + ')' : '') + ' · ' + feeLabel(modelFee({id: connection.model}, connection))),
-                    option('__cli_default__', t('跟随 CLI 默认模型') + ' · ' + feeLabel('unknown')),
-                    ...modelOptions(discovery.models, cliModel, connection)),
+                    option('', t('沿用连接默认') + (connection.model ? ' (' + connection.model + ')' : '') + ' · ' + modelFeeText({id: connection.model}, connection)),
+                    option('__cli_default__', t('跟随 CLI 默认模型') + ' · ' + t('费用未知')),
+                    ...modelOptions(combinedCliModels(discovery.models, savedCliModels(connection)), cliModel, connection)),
                   cliAgent?.modelsDiscovery === true && h('button', {
                     type: 'button', className: 'dshc-text-btn', disabled: discovery.loading, onClick: () => discovery.refresh(),
                   }, discovery.loading ? t('正在刷新模型…') : t('刷新模型'))),
-                !cliAgent?.modelsDiscovery && h('small', null, t('此 CLI 暂无可靠模型枚举接口，可沿用已配置连接或 CLI 默认。')),
+                !cliAgent?.modelsDiscovery && h('small', null, t('此 CLI 暂无可靠模型枚举接口，可在 CLI 连接的模型管理中手动登记。')),
                 discovery.error && h('p', { role: 'alert', className: 'dshc-group-error' }, discovery.error)),
+              connection && !supportsModelManager(connection.agentId) && h('small', null, t('此 CLI 的模型由 CLI 自身配置，指挥官不覆盖。')),
               connection?.agentId === 'antigravity' && renderCliEffort({
                 discovery, connection: cliModel === '__cli_default__' ? { ...connection, model: '', effort: '' } : connection, model: cliModel === '__cli_default__' ? '' : cliModel, custom: modelIsCustom, effort, reset: effortNotice,
                 onChange: value => { setEffort(value); setEffortNotice(false) },
@@ -2418,14 +2539,68 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
       return { data, notice, busy, run }
     }
 
+    function ModelManager({ connection, agent, bots, run, busy, notice, close }) {
+      const discovery = useCliModelDiscovery({ enabled: agent?.modelsDiscovery === true, agentId: connection.agentId, connectionId: connection.id, executable: connection.executable || '' })
+      const editorRef = React.useRef(null)
+      const [picked, setPicked] = React.useState('')
+      const [name, setName] = React.useState('')
+      const [fee, setFee] = React.useState('auto')
+      const saved = savedCliModels(connection, bots)
+      const models = combinedCliModels(discovery.models, saved)
+      const edit = item => {
+        setPicked(item.id)
+        setName(item.label === item.id || item.saved ? ((connection.manualModels || []).find(m => m.id === item.id)?.label || '') : item.label)
+        setFee(storedBilling(connection, item.id))
+        editorRef.current?.scrollIntoView?.({block:'nearest'})
+      }
+      const reset = () => { setPicked(''); setName(''); setFee('auto') }
+      const save = async event => {
+        event.preventDefault()
+        if (await run('cli-model-save', { connectionId: connection.id, executable: connection.executable || '', model: picked.trim(), label: name, billing: fee })) reset()
+      }
+      const remove = async id => {
+        if (await run('cli-model-remove', { connectionId: connection.id, executable: connection.executable || '', model: id })) {
+          if (picked === id) reset()
+        }
+      }
+      return h(Dialog, { title: t('模型管理') + ' · ' + connection.name, close },
+        h('p', { className: 'dshc-dialog-note' }, t('按连接登记模型、名称和费用，不改变连接默认模型或 Bot。目录与费用分类不代表账号可用额度。')),
+        agent?.modelsDiscovery && h('button', { type: 'button', className: 'dshc-btn', disabled: discovery.loading || busy, onClick: discovery.refresh }, t(discovery.loading ? '正在刷新模型…' : '刷新模型')),
+        !agent?.modelsDiscovery && h('p', { className: 'dshc-dialog-note' }, t('当前 CLI 未提供已验证的自动目录，请手动登记实际模型 ID。')),
+        discovery.error && h('p', { role: 'alert', className: 'dshc-group-error' }, discovery.error),
+        discovery.fetchedAt && h('small', null, t(discovery.source === 'cache' ? '缓存目录' : '最近读取') + ' · ' + discovery.fetchedAt),
+        h('ul', { className: 'dshc-directory-list' }, ...models.map(item => {
+          const linked = bots.filter(bot => bot.connectionId === connection.id && !bot.cliUseDefault && (bot.cliModel || connection.model) === item.id)
+          const registered = (connection.manualModels || []).some(m => m.id === item.id)
+          return h('li', { key: item.id, className: 'dshc-settings-block' },
+            h('strong', null, item.label || item.id), h('small', null, item.id + ' · ' + modelFeeText(item, connection)),
+            h('small', null, (discovery.error || !discovery.models.some(m => m.id === item.id) ? t('已保存/未验证') : t('CLI 模型目录')) + (connection.model === item.id ? ' · ' + t('连接默认模型') : '')),
+            linked.length > 0 && h('small', null, linked.map(botLabel).join('、')),
+            h('div', { className: 'dshc-dialog-actions' },
+              h('button', { type:'button', className:'dshc-btn', disabled:busy, onClick:()=>edit(item) }, t('编辑模型')),
+              registered && !linked.length && connection.model !== item.id && h('button', { type:'button', className:'dshc-btn', disabled:busy, onClick:()=>remove(item.id) }, t('移除登记'))))
+        })),
+        h('form', { ref:editorRef, className: 'dshc-profile-form', onSubmit: save },
+          h('label', null, t('模型 ID（手动登记）'), h('input', { required:true, maxLength:160, value:picked, onChange:e=>{const value=e.target.value;setPicked(value);if(value.trim()!==picked.trim())setFee(storedBilling(connection,value.trim()))} })),
+          h('label', null, t('模型显示名称（可选）'), h('input', { maxLength:100, value:name, onChange:e=>setName(e.target.value) })),
+          h('label', null, t('当前模型费用（由你确认）'), h('select', { value:fee, onChange:e=>setFee(e.target.value) },
+            option('auto',t('自动（未确认）')), ...['unknown','free','subscription','metered'].map(f=>option(f,feeLabel(f))))),
+          notice && h('p', { role:'alert', className:'dshc-group-error' }, notice),
+          h('footer', { className:'dshc-dialog-actions' },
+            h('button', { type:'button', className:'dshc-btn', onClick:reset }, t('清空')),
+            h('button', { type:'submit', className:'dshc-btn dshc-btn-primary', disabled:busy || !picked.trim() }, t('保存模型')))))
+    }
+
     function CliConnections({ data, run, busy, notice, focusAgent, createBot, editBot }) {
       const { connections = [], cliAgents = [] } = data
       const saved = focusAgent ? connections.filter(item => item.agentId === focusAgent) : connections
       const [editor, setEditor] = React.useState(null)
+      const [managerId, setManagerId] = React.useState(null)
+      const managed = connections.find(item => item.id === managerId)
       const [agentId, setAgent] = React.useState(focusAgent || '')
       const [checks, setChecks] = React.useState({})
       const [model, setModel] = React.useState('')
-      const [billing, setBilling] = React.useState('unknown')
+      const [billing, setBilling] = React.useState('auto')
       const [effort, setEffort] = React.useState('')
       const [executable, setExecutable] = React.useState('')
       const [customModel, setCustomModel] = React.useState(false)
@@ -2442,7 +2617,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
       const updateModel = (value, typing = false) => {
         setCustomModel(false)
         setModel(value)
-        setBilling(editor?.billingByModel?.[value] || (editor?.billingModel === value ? editor.billing : 'unknown'))
+        setBilling(pathChanged ? 'auto' : storedBilling(editor, value))
         const reset = !typing && Boolean(effort) && !cliEffortChoices(discovery, value).includes(effort)
         if (reset) setEffort('')
         setEffortNotice(reset)
@@ -2450,7 +2625,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
       const start = connection => {
         setAgent(connection?.agentId || focusAgent || cliAgents[0]?.id || '')
         setModel(connection?.model || '')
-        setBilling(connection?.billing || 'unknown')
+        setBilling(storedBilling(connection, connection?.model))
         setEffort(connection?.effort || '')
         setExecutable(connection?.executable || '')
         setCustomModel(false)
@@ -2460,7 +2635,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
       const save = async event => {
         event.preventDefault()
         const fields = Object.fromEntries(new FormData(event.currentTarget))
-        const payload = { ...fields, id: editor.id, agentId, model, billing, catalogSelection: true, timeoutMinutes: Number(fields.timeoutMinutes) }
+        const payload = { ...fields, id: editor.id, agentId, model, billing, billingExplicit: billing === 'unknown', catalogSelection: true, timeoutMinutes: Number(fields.timeoutMinutes) }
         if (discoveryEnabled) {
           payload.model = model
           payload.effort = agentId === 'antigravity' ? effort : ''
@@ -2485,11 +2660,12 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
             const linked = data.bots.filter(bot => bot.connectionId === connection.id)
             const type = cliAgents.find(cli => cli.id === connection.agentId)
             return h('li', { className: 'dshc-settings-block', key: connection.id },
-              h('div', { className: 'dshc-profile-hero' },
+              h('div', { className: 'dshc-profile-hero dshc-cli-connection-hero' },
                 h(BotAvatar, { bot: { kind: 'cli', agentId: connection.agentId, modelName: type?.name }, size: 40 }),
                 h('div', { className: 'dshc-row-copy' }, h('strong', null, connection.name),
                   h('small', null, [type?.name, connection.timeoutMinutes + t(' 分钟'), connection.model].filter(Boolean).join(' · '))),
                 h('button', { type: 'button', className: 'dshc-btn', disabled: busy, onClick: () => check(connection.id) }, t('检测')),
+                supportsModelManager(connection.agentId) && h('button', { type: 'button', className: 'dshc-btn', disabled: busy, onClick: () => setManagerId(connection.id) }, t('模型管理')),
                 h('button', { type: 'button', className: 'dshc-btn', disabled: busy, onClick: () => start(connection) }, t('编辑'))),
               h('small', null, connection.executable || t('通过 PATH 查找 ') + (type?.bin || connection.agentId)),
               createBot && h('div', { className: 'dshc-cli-links' },
@@ -2500,13 +2676,14 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
                   h(DockIcon, { name: 'plus' }), t('创建 CLI Bot'))),
               checks[connection.id] && h('p', { role: 'status', className: 'dshc-dialog-note' }, status[checks[connection.id]]))
           })),
-        !editor && notice && h('p', { role: 'alert', className: 'dshc-group-error' }, notice),
+        !editor && !managed && notice && h('p', { role: 'alert', className: 'dshc-group-error' }, notice),
+        managed && h(ModelManager, { key:managed.id, connection:managed, agent:cliAgents.find(item=>item.id===managed.agentId), bots:data.bots || [], run,busy,notice,close:()=>setManagerId(null) }),
         editor && h(Dialog, { title: editor.id ? t('编辑 CLI 连接') : t('添加 CLI 连接'), close: () => setEditor(null) },
           h('form', { className: 'dshc-profile-form', onSubmit: save },
             h('fieldset', { disabled: busy, className: 'dshc-profile-form' },
               h('label', null, 'CLI', h('select', { value: agentId, disabled: Boolean(editor.id || focusAgent), onChange: e => {
                 setAgent(e.target.value)
-                setBilling('unknown')
+                setBilling('auto')
                 setExecutable('')
                 setModel('')
                 setEffort('')
@@ -2515,24 +2692,26 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
               } },
                 ...cliAgents.map(item => option(item.id, item.name)))),
               h('label', null, t('连接名称'), h('input', { name: 'name', defaultValue: editor.name, maxLength: 60, placeholder: agent?.name })),
-              h('label', null, t('可执行文件路径（可选）'), h('input', { name: 'executable', value: executable, onChange: e => { setExecutable(e.target.value); setBilling('unknown'); setEffortNotice(false) }, placeholder: t('留空，从 PATH 查找 ') + (agent?.bin || '') })),
+              h('label', null, t('可执行文件路径（可选）'), h('input', { name: 'executable', value: executable, onChange: e => { const next=e.target.value; setExecutable(next); if(next.trim()!==executable.trim()){ setBilling('auto'); setEffortNotice(false); if(!discoveryEnabled){setModel(''); setEffort('');setCustomModel(false)} } }, placeholder: t('留空，从 PATH 查找 ') + (agent?.bin || '') })),
+              !discoveryEnabled && supportsModelManager(agentId) && pathChanged && h('p', { role:'status', className:'dshc-dialog-note' }, t('路径已更改，默认模型已重置。保存连接后可重新登记模型。')),
               discoveryEnabled && pathChanged && !discovery.loaded && !discovery.loading &&
                 h('p', { role: 'status', className: 'dshc-dialog-note' }, t('路径已更改，点击「刷新模型」读取新列表。')),
               h('label', null, t('默认任务时限'), h('select', { name: 'timeoutMinutes', defaultValue: editor.timeoutMinutes || 30 },
                 ...[30, 60, 120].map(n => option(n, n + t(' 分钟'))))),
-              agentId && h(React.Fragment, null,
+              supportsModelManager(agentId) && h(React.Fragment, null,
                 h('label', null, t('模型选择'),
                   h('select', { name: 'model', value: modelSelectValue, onChange: e => updateModel(e.target.value) },
-                    option('', t('跟随 CLI 默认模型') + ' · ' + feeLabel('unknown')),
-                    ...modelOptions(discovery.models, model, { ...editor, agentId, billingModel: model, billing, billingByModel: { ...editor.billingByModel, [model]: billing } })),
+                    option('', t('跟随 CLI 默认模型') + ' · ' + t('费用未知')),
+                    ...modelOptions(combinedCliModels(discovery.models, pathChanged ? [] : savedCliModels(editor)), model, draftBilling(editor, pathChanged, agentId, model, billing))),
                   discoveryEnabled && h('button', {
                     type: 'button', className: 'dshc-text-btn', disabled: discovery.loading, onClick: () => discovery.refresh(),
                   }, discovery.loading ? t('正在刷新模型…') : t('刷新模型'))),
                 model && h('label', null, t('当前模型费用（由你确认）'),
                   h('select', { value: billing, onChange: e => setBilling(e.target.value) },
-                    ...['unknown','free','subscription','metered'].map(fee => option(fee, feeLabel(fee))))),
-                !discoveryEnabled && h('small', null, t('此 CLI 暂无可靠模型枚举接口，保留已保存模型或使用默认。')),
+                    option('auto', t('自动（未确认）')), ...['unknown','free','subscription','metered'].map(fee => option(fee, feeLabel(fee))))),
+                !discoveryEnabled && h('small', null, t('此 CLI 暂无可靠模型枚举接口，可在 CLI 连接的模型管理中手动登记。')),
                 discoveryEnabled && discovery.error && h('p', { role: 'alert', className: 'dshc-group-error' }, discovery.error)),
+              agentId && !supportsModelManager(agentId) && h('small', null, t('此 CLI 的模型由 CLI 自身配置，指挥官不覆盖。')),
               agentId === 'antigravity' && renderCliEffort({
                 discovery, model, custom: modelIsCustom, effort, reset: effortNotice, uncontrolled: !discoveryEnabled,
                 onChange: value => { setEffort(value); setEffortNotice(false) },
@@ -2997,7 +3176,8 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
         !task.reviewNote && previous?.reviewNote && h('p', { className: 'dshc-duty-note' },
           h('strong', null, t('上次退回原因')), ' · ', previous.reviewNote),
         task.execution && h('small', null, 'CLI ' + task.execution.runId + ' · ' + task.execution.processStatus +
-          (task.execution.exitCode == null ? '' : ' · exit ' + task.execution.exitCode) + ' · ' + t('Token/费用未取得')),
+          (task.execution.exitCode == null ? '' : ' · exit ' + task.execution.exitCode)),
+        task.execution && modelReceipt(task.execution),
         task.error && h('p', { className: 'dshc-group-error' }, translateDeliveryMessage(task.error)),
         task.reply && h('details', null, h('summary', null, t('查看结果')),
           task.originalReplyChars > task.reply.length && h('small', null, t('仅显示已保存的部分内容')),

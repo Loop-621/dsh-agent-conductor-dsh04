@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, rmSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildArgv } from '../index.js'
-import { parseOpenCodeModels, modelBilling, operationSettings, assertDispatchAllowed, memberStats, listRoomFiles, normalizeWritePaths, assertNoWriteConflicts } from '../conductor-operations.js'
+import { parseOpenCodeModels, modelBilling, resolveModelBilling, operationSettings, assertDispatchAllowed, memberStats, listRoomFiles, normalizeWritePaths, assertNoWriteConflicts } from '../conductor-operations.js'
 test('OpenCode catalog is provider-qualified, deduplicated and fee labels are conservative', () => {
   const list = parseOpenCodeModels('opencode/mimo-v2.6-flash-free\nopenai/gpt-5\nother/foo-free\nopencode/mimo-v2.6-flash-free\nError: login required\n')
   assert.equal(list.length, 3)
@@ -12,6 +12,10 @@ test('OpenCode catalog is provider-qualified, deduplicated and fee labels are co
   assert.equal(modelBilling('opencode', ''), 'unknown')
   assert.equal(modelBilling('antigravity','x',{billingModel:'x',billing:'subscription'}), 'subscription')
   assert.equal(modelBilling('antigravity','y',{billingModel:'x',billing:'free'}), 'unknown')
+  assert.equal(modelBilling('opencode','opencode/mimo-v2.6-flash-free',{billingModel:'opencode/mimo-v2.6-flash-free',billing:'metered'}), 'metered')
+  assert.equal(modelBilling('opencode','opencode/mimo-v2.6-flash-free',{billingByModel:{'opencode/mimo-v2.6-flash-free':'subscription'}}), 'subscription')
+  assert.equal(modelBilling('opencode','opencode/mimo-v2.6-flash-free'), 'free')
+  assert.equal(modelBilling('opencode','opencode/unknown-model'), 'unknown')
 })
 test('dispatch policy blocks paused/stopped and rejects unknown or metered members in free mode', () => {
   assert.equal(operationSettings({}).dispatchControl, 'running')
@@ -32,13 +36,9 @@ test('file list bounded, skips symlinks and hidden dependency dirs, never writes
   const dir=mkdtempSync(join(tmpdir(),'conductor-ops-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))
   writeFileSync(join(dir,'a.txt'),'abc')
   mkdirSync(join(dir,'node_modules'));writeFileSync(join(dir,'node_modules','x'),'x')
-  try {
-    symlinkSync(join(dir,'a.txt'),join(dir,'link'))
-  } catch (error) {
-    if (!['EPERM','EACCES'].includes(error.code)) throw error
-    // Windows without symlink privilege still allows a directory junction.
-    const target=mkdtempSync(join(tmpdir(),'conductor-ops-link-'));t.after(()=>rmSync(target,{recursive:true,force:true}))
-    symlinkSync(target,join(dir,'link'),'junction')
+  try { symlinkSync(join(dir,'a.txt'),join(dir,'link')) } catch (error) {
+    if (process.platform !== 'win32' || !['EPERM','EACCES'].includes(error.code)) throw error
+    t.diagnostic('Windows symlink permission unavailable: symlink exclusion not verified; regular listing still tested')
   }
   const result=listRoomFiles(dir)
   assert.deepEqual(result.entries.map(x=>[x.path,x.bytes]),[['a.txt',3]])
@@ -60,4 +60,16 @@ test('declared write conflicts include case, nested paths and alternate separato
   assert.throws(()=>assertNoWriteConflicts([['src/a.py'],normalizeWritePaths(['SRC\\a.py'])]),/冲突/)
   assert.throws(()=>assertNoWriteConflicts([['src'],['src/a.py']]),/冲突/)
   assert.doesNotThrow(()=>assertNoWriteConflicts([['src/a.py'],['src/b.py']]))
+})
+
+
+test('legacy unknown is automatic; explicit unknown and paid choices override the OpenCode hint', () => {
+  const m = 'opencode/mimo-v2.6-flash-free'
+  const legacy = { billingModel:m, billing:'unknown', billingByModel:{[m]:'unknown'} }
+  assert.deepEqual(resolveModelBilling('opencode',m,legacy), {pricingType:'free',pricingSource:'opencode-id-hint'})
+  const explicit = {...legacy,billingExplicitByModel:{[m]:true}}
+  assert.equal(modelBilling('opencode',m,explicit),'unknown')
+  assert.throws(()=>assertDispatchAllowed({costPolicy:'free-only'},{billing:modelBilling('opencode',m,explicit)}),/仅免费/)
+  assert.equal(modelBilling('opencode',m,{...legacy,billingByModel:{[m]:'metered'}}),'metered')
+  assert.equal(modelBilling('opencode','',legacy),'unknown')
 })

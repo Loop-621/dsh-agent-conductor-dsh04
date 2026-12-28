@@ -1,4 +1,4 @@
-import { modelBilling, operationSettings, assertDispatchAllowed, memberStats, listRoomFiles, BILLING_LABELS, WORKFLOW_MODES, normalizeWritePaths, assertNoWriteConflicts } from './conductor-operations.js'
+import { modelBilling, resolveModelBilling, operationSettings, assertDispatchAllowed, memberStats, listRoomFiles, BILLING_LABELS, WORKFLOW_MODES, normalizeWritePaths, assertNoWriteConflicts } from './conductor-operations.js'
 import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -20,6 +20,14 @@ function cliModelId(agentId, value) {
   return model
 }
 /** Reasoning effort levels accepted by the native Antigravity CLI (agy --effort). */
+const MODEL_SELECT_AGENTS = new Set(['codex', 'gemini', 'antigravity', 'workbuddy', 'opencode'])
+function manualModelId(agentId, value) {
+  if (typeof value !== 'string' || !/^[a-z0-9][a-z0-9._:/-]{0,159}$/i.test(value)) throw Error('模型须为 CLI 显示的有效 ID')
+  return cliModelId(agentId, value)
+}
+function manualModels(connection) {
+  return Array.isArray(connection?.manualModels) ? connection.manualModels : []
+}
 const CLI_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
 
 function raceWithSignal(promise, signal) {
@@ -46,6 +54,8 @@ async function resolveEffectiveCliConnection(connection, profile, probeModels, s
   const botEffort = typeof profile?.reasoningEffort === 'string' ? profile.reasoningEffort.trim() : ''
   const effectiveConnection = {
     ...connection,
+    configuredModel: profile?.cliUseDefault ? null : botModel || connection.model || null,
+    configuredModelSource: profile?.cliUseDefault ? 'cli-default' : botModel ? 'bot-override' : connection.model ? 'connection-default' : 'cli-default',
     ...(profile?.cliUseDefault ? { model: '', effort: '' } : botModel ? { model: botModel } : {}),
     ...(botEffort ? { effort: botEffort } : {}),
   }
@@ -518,20 +528,49 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       if (!agent || (old && old.agentId !== agent.id)) throw Error('请选择有效的 CLI')
       const executable = clean(data.executable, 4096)
       if (executable && (!isAbsolute(executable) || executable.includes('\0'))) throw Error('可执行文件必须使用绝对路径')
-      await validateCatalogSelection(data, agent, executable, clean(data.model, 160), old?.executable === executable ? [old?.model] : [])
+      await validateCatalogSelection(data, agent, executable, clean(data.model, 160), old && (old.executable || '') === executable ? [old.model, ...manualModels(old).map(item => item.id)] : [])
       const timeoutMinutes = data.timeoutMinutes ?? 30
       if (!cli.timeouts.includes(timeoutMinutes)) throw Error('任务时限须为 30、60 或 120 分钟')
       const connection = {
         id: old?.id || randomUUID(), agentId: agent.id, name: clean(data.name, 60) || agent.name,
         executable, timeoutMinutes,
         model: ['codex', 'gemini', 'antigravity', 'workbuddy', 'opencode'].includes(agent.id) ? cliModelId(agent.id, data.model) : '',
-        billing: Object.hasOwn(BILLING_LABELS, data.billing) ? data.billing : (old?.model === data.model ? old?.billing : 'unknown'),
+        billing: 'unknown',
         billingModel: clean(data.model, 160),
         effort: agent.id === 'antigravity' && CLI_EFFORT_LEVELS.includes(data.effort) ? data.effort : '',
       }
-      const billingPairs = old?.executable === connection.executable ? Object.entries(old?.billingByModel || {}) : []
-      if (connection.model && connection.billing) billingPairs.push([connection.model, connection.billing])
-      connection.billingByModel = Object.fromEntries(billingPairs.slice(-100))
+      const samePath = Boolean(old) && (old.executable || '') === connection.executable
+      connection.manualModels = samePath ? manualModels(old) : []
+      const billingPairs = new Map(samePath ? Object.entries(old.billingByModel || {}) : [])
+      const explicit = new Map(samePath ? Object.entries(old.billingExplicitByModel || {}) : [])
+      // Migrate a legacy top-level confirmed fee before changing the selected model.
+      // Use the same precedence as dispatch, including explicit unknown markers.
+      if (samePath && old.billingModel) {
+        const legacy = resolveModelBilling(agent.id, old.billingModel, old)
+        if (legacy.pricingSource === 'user-config') billingPairs.set(old.billingModel, legacy.pricingType)
+      }
+      const selected = connection.model
+      const provided = data.billing === 'auto' || Object.hasOwn(BILLING_LABELS, data.billing)
+      if (selected && provided) {
+        billingPairs.delete(selected)
+        explicit.delete(selected)
+        if (data.billing !== 'auto') {
+          billingPairs.set(selected, data.billing)
+          if (data.billing === 'unknown' && data.billingExplicit === true) explicit.set(selected, true)
+        }
+      }
+      // Keep the selected entry at the end of the bounded history.
+      if (selected && billingPairs.has(selected)) {
+        const value = billingPairs.get(selected)
+        billingPairs.delete(selected)
+        billingPairs.set(selected, value)
+      }
+      connection.billingByModel = Object.fromEntries([...billingPairs].slice(-100))
+      connection.billingExplicitByModel = Object.fromEntries([...explicit].filter(([key]) => Object.hasOwn(connection.billingByModel, key) && connection.billingByModel[key] === 'unknown'))
+      connection.billingModel = selected
+      // No input fee and a different executable means no inherited user configuration.
+      // Keep top-level fields as a backward-compatible projection of the selected model.
+      connection.billing = selected && Object.hasOwn(connection.billingByModel, selected) ? connection.billingByModel[selected] : 'unknown'
       if (old && old.executable !== connection.executable) {
         for (const room of state.rooms) for (const member of room.members) {
           if (member.workbuddyEditGrant?.connectionId === old.id) delete member.workbuddyEditGrant
@@ -540,6 +579,50 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       }
       if (old) Object.assign(old, connection)
       else connections.push(connection)
+      save()
+      return { connection }
+    }
+    // Connection-scoped model management does not change the default model,
+    // Bot bindings, executor path or permissions.
+    if (action === 'cli-model-save') {
+      const connection = connectionOf(data.connectionId)
+      if (!connection || !MODEL_SELECT_AGENTS.has(connection.agentId)) throw Error('此 CLI 不支持模型管理')
+      if ((data.executable ?? '') !== (connection.executable || '')) throw Error('连接路径已变更，请重新打开模型管理')
+      const id = manualModelId(connection.agentId, data.model)
+      if (data.billing !== 'auto' && !Object.hasOwn(BILLING_LABELS, data.billing)) throw Error('请选择有效费用类型')
+      const label = typeof data.label === 'string' ? data.label.trim() : ''
+      if (label.length > 100 || /[\p{C}\p{Zl}\p{Zp}]/u.test(label)) throw Error('模型名称无效')
+      const records = new Map(manualModels(connection).map(item => [item.id, item]))
+      if (!records.has(id) && records.size >= 100) throw Error('每个连接最多保存100个模型')
+      const fees = new Map(Object.entries(connection.billingByModel || {}))
+      const flags = new Map(Object.entries(connection.billingExplicitByModel || {}))
+      const legacy = resolveModelBilling(connection.agentId, connection.billingModel, connection)
+      if (connection.billingModel && legacy.pricingSource === 'user-config') fees.set(connection.billingModel, legacy.pricingType)
+      fees.delete(id); flags.delete(id)
+      if (data.billing !== 'auto') {
+        fees.set(id, data.billing)
+        if (data.billing === 'unknown') flags.set(id, true)
+      }
+      if (fees.size > 100) throw Error('费用记录已达100项，请先清理旧记录')
+      records.set(id, { id, label })
+      connection.manualModels = [...records.values()]
+      connection.billingByModel = Object.fromEntries(fees)
+      connection.billingExplicitByModel = Object.fromEntries([...flags].filter(([key]) => fees.get(key) === 'unknown'))
+      if (connection.billingModel === id || connection.model === id) {
+        connection.billingModel = connection.model || id
+        connection.billing = fees.get(connection.billingModel) || 'unknown'
+      }
+      save()
+      return { connection }
+    }
+    if (action === 'cli-model-remove') {
+      const connection = connectionOf(data.connectionId)
+      if (!connection || (data.executable ?? '') !== (connection.executable || '')) throw Error('连接已变更，请重新打开模型管理')
+      const id = manualModelId(connection.agentId, data.model)
+      // Do not remove a model still referenced by a default or Bot.
+      if (connection.model === id || state.bots.some(bot => bot.connectionId === connection.id && bot.cliModel === id)) throw Error('模型仍被连接或 Bot 使用，不能移除')
+      connection.manualModels = manualModels(connection).filter(item => item.id !== id)
+      // Do not erase confirmed fees: discovery may still return this model.
       save()
       return { connection }
     }
@@ -615,7 +698,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
         : undefined
       if (kind === 'cli' && !agent) throw Error('请选择已配置的 CLI 连接')
       if (kind === 'model' && !model) throw Error('请选择当前可用的模型')
-      if (kind === 'cli') await validateCatalogSelection(data, agent, connection.executable, clean(data.cliModel, 160), [connection.model, ...(old?.connectionId === connection.id ? [old.cliModel] : [])])
+      if (kind === 'cli') await validateCatalogSelection(data, agent, connection.executable, clean(data.cliModel, 160), [connection.model, ...manualModels(connection).map(item => item.id), ...(old?.connectionId === connection.id ? [old.cliModel] : [])])
       const nickname = clean(data.nickname, 40)
       if (nickname && (nameProblem(nickname) || /[〔〕]/.test(nickname))) throw Error('昵称含有点名保留字符')
       const bot = old || { id: randomUUID().slice(0, 8) }
