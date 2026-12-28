@@ -5,7 +5,7 @@ import { matchProviderId } from './vendor/ds-bot/provider-logo-data.js'
 import { modelPortrait, MODEL_PORTRAITS } from './conductor-portraits.js'
 import { nameProblem } from './vendor/ds-bot/mentions.js'
 import { displayName, recipients, selectedLabel } from './conductor-recipients.js'
-import { DEFAULT_MAX_ATTEMPTS, MAX_DELEGATE_CALLS, MAX_TASKS_PER_ROUND, TASK_REPLY_STORAGE_LIMIT, buildReworkPrompt, createTaskRecord, formatReviewCard, normalizeMaxAttempts, readTaskOutput, recentWork, reviewModeOf, reviewSettings, serializeTaskResult } from './conductor-review-loop.js'
+import { DEFAULT_MAX_ATTEMPTS, dispatchSettings, classifyTaskReply, TASK_REPLY_STORAGE_LIMIT, buildReworkPrompt, createTaskRecord, formatReviewCard, normalizeMaxAttempts, readTaskOutput, recentWork, reviewModeOf, reviewSettings, serializeTaskResult } from './conductor-review-loop.js'
 
 export { displayName, recipients } from './conductor-recipients.js'
 
@@ -158,9 +158,27 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       delete target.contextId
       recovered = true
     }
-    for (const task of target.tasks || []) if (task.status === 'running' || task.status === 'queued') {
-      task.status = 'interrupted'
-      recovered = true
+    for (const task of target.tasks || []) {
+      if (task.status === 'running' || task.status === 'queued') {
+        task.status = 'interrupted'
+        task.outcome = 'interrupted'
+        recovered = true
+      } else if (task.status === 'done' && !task.outcome) {
+        // Old versions marked any returned text done. Preserve reviewed/user-
+        // accepted tasks; relabel only explicit negative member receipts.
+        const receipt = classifyTaskReply(task.reply)
+        if (task.reviewStatus === 'approved') {
+          task.outcome = 'approved'
+          task.evidence = task.acceptedByUser ? 'user-acceptance' : 'supervisor-review'
+        } else {
+          Object.assign(task, receipt)
+          if (['failed', 'blocked'].includes(receipt.outcome)) {
+            task.status = 'failed'
+            task.error ||= '历史成员回执报告失败或阻塞'
+          }
+        }
+        recovered = true
+      }
     }
   }
   if (recovered) save()
@@ -185,9 +203,9 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
   }
   // This grant is stored on the group member, not the reusable Bot or CLI
   // connection. Only an explicitly authorized owner operation can set it.
-  function workbuddyEditGranted(room, member, connection) {
-    const grant = member.workbuddyEditGrant
-    return !room.direct && connection?.agentId === 'workbuddy' &&
+  function memberEditGranted(room, member, connection, kind) {
+    const grant = member[kind + 'EditGrant']
+    return !room.direct && connection?.agentId === kind &&
       Boolean(grant && grant.connectionId === connection.id &&
         grant.executable === (connection.executable || '') && grant.cwd === room.workerCwd &&
         isManagedRoomDirectory(file, room))
@@ -198,7 +216,10 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       return { ...visibleBot(bot), name: displayName(bot), mention: selectedLabel(bot), role: member.role ?? bot.role,
         working: pending.has(member.sessionId) || runningCli.has(cliKey(room, member.id)),
         ...(bot.kind === 'cli' && connectionOf(bot.connectionId)?.agentId === 'workbuddy' ? {
-          workbuddyEdit: workbuddyEditGranted(room, member, connectionOf(bot.connectionId)),
+          workbuddyEdit: memberEditGranted(room, member, connectionOf(bot.connectionId), 'workbuddy'),
+        } : {}),
+        ...(bot.kind === 'cli' && connectionOf(bot.connectionId)?.agentId === 'codex' ? {
+          codexEdit: memberEditGranted(room, member, connectionOf(bot.connectionId), 'codex'),
         } : {}) }
     })
   }
@@ -221,7 +242,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
   // A grant belongs to a specific opt-in. Revoking it also invalidates queued
   // rework and retries, even after the user switches the feature back on.
   function configureReview(room, data) {
-    const settings = reviewSettings(room, data)
+    const settings = { ...reviewSettings(room, data), ...dispatchSettings(room, data) }
     if (!settings.allowCliRework) delete room.cliReworkGrant
     else if (!room.cliReworkGrant) room.cliReworkGrant = randomUUID()
     Object.assign(room, settings)
@@ -230,7 +251,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
 
   function reviewSnapshot(room) {
     const { reviewMode, maxAttempts, allowCliRework } = reviewSettings(room)
-    return { reviewMode, reviewLimit: reviewMode === 'auto' ? maxAttempts : 1,
+    return { ...dispatchSettings(room), reviewMode, reviewLimit: reviewMode === 'auto' ? maxAttempts : 1,
       ...(allowCliRework && room.cliReworkGrant ? { cliReworkGrant: room.cliReworkGrant } : {}) }
   }
 
@@ -258,21 +279,23 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       }
       task.reviewStatus = 'approved'
       task.acceptedByUser = true
+      task.outcome = 'approved'
+      task.evidence = 'user-acceptance'
       return
     }
     throw Error('找不到对应的分工任务')
   }
 
   function view(room, details = false) {
-    const base = { id: room.id, title: room.title, workspaceId: room.workspaceId, leadId: room.leadId, ...reviewSettings(room),
+    const base = { id: room.id, title: room.title, workspaceId: room.workspaceId, leadId: room.leadId, ...reviewSettings(room), ...dispatchSettings(room),
       autoReview: reviewModeOf(room) !== 'summary', members: roster(room), rules: room.workspaceId ? state.projects[room.workspaceId] || '' : room.rules || '' }
     if (!details) return base
     const work = recentWork(room.rounds).map(task => {
       const { id, memberId, name, goal, acceptanceCriteria, parentTaskId, attempt, maxAttempts, status,
-        reviewNote, fixInstructions, acceptedByUser, reply, originalReplyChars, error, startedAt, endedAt } = task
+        reviewNote, fixInstructions, acceptedByUser, reply, originalReplyChars, error, startedAt, endedAt, outcome, evidence, execution } = task
       return { id, memberId, name, goal, acceptanceCriteria, parentTaskId, attempt: attempt || 1, maxAttempts: maxAttempts || DEFAULT_MAX_ATTEMPTS,
         autoReview: task.autoReview === true, reviewMode: reviewModeOf(task), status, reviewStatus: taskReviewStatus(task),
-        reviewNote, fixInstructions, acceptedByUser, reply, originalReplyChars, error, startedAt, endedAt }
+        reviewNote, fixInstructions, acceptedByUser, reply, originalReplyChars, error, startedAt, endedAt, outcome, evidence, execution }
     })
     const failedRound = retryableRound(room)
     return { ...base, work,
@@ -496,6 +519,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       if (old && old.executable !== connection.executable) {
         for (const room of state.rooms) for (const member of room.members) {
           if (member.workbuddyEditGrant?.connectionId === old.id) delete member.workbuddyEditGrant
+          if (member.codexEditGrant?.connectionId === old.id) delete member.codexEditGrant
         }
       }
       if (old) Object.assign(old, connection)
@@ -595,7 +619,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       const cliModel = kind === 'cli' && ['codex', 'gemini', 'antigravity', 'workbuddy'].includes(agent?.id) ? cliModelId(agent.id, data.cliModel) : ''
       if (old && old.connectionId !== connection?.id) {
         for (const room of state.rooms) for (const member of room.members) {
-          if (member.id === old.id) delete member.workbuddyEditGrant
+          if (member.id === old.id) { delete member.workbuddyEditGrant; delete member.codexEditGrant }
         }
       }
       Object.assign(bot, { kind, nickname, provider: model?.provider, model: model?.id, modelName: model?.name || agent.name,
@@ -658,14 +682,16 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
         delete member.sessionId
         delete member.lastSeen
         delete member.workbuddyEditGrant
+        delete member.codexEditGrant
       }
       room.workspaceId = workspaceId
       room.workerCwd = cwd
-    } else if (action === 'workbuddy-edit') {
+    } else if (['workbuddy-edit', 'codex-edit'].includes(action)) {
+      const kind = action === 'codex-edit' ? 'codex' : 'workbuddy'
       const member = room.members.find(item => item.id === data.id)
       const profile = member && botOf(member.id)
       const connection = profile?.kind === 'cli' && connectionOf(profile.connectionId)
-      if (!member || connection?.agentId !== 'workbuddy') throw Error('仅支持 WorkBuddy 群成员')
+      if (!member || connection?.agentId !== kind) throw Error('仅支持对应 CLI 群成员')
       if (typeof data.enabled !== 'boolean') throw Error('请选择有效的编辑授权状态')
       if ([...active.keys()].some(key => key.startsWith(room.id + '/')) || runningCli.has(cliKey(room, member.id))) {
         throw Error('本群正在执行任务，请结束本轮后再修改授权')
@@ -674,8 +700,8 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
         if (!isManagedRoomDirectory(file, room)) throw Error('编辑授权仅支持指挥官自动创建的独立会话目录')
         // Bind to the exact connection and directory. Do not automatically
         // transfer the grant to an external project or a different executable.
-        member.workbuddyEditGrant = { connectionId: connection.id, executable: connection.executable || '', cwd: room.workerCwd }
-      } else delete member.workbuddyEditGrant
+        member[kind + 'EditGrant'] = { connectionId: connection.id, executable: connection.executable || '', cwd: room.workerCwd }
+      } else delete member[kind + 'EditGrant']
       record(room, displayName(profile) + (data.enabled ? '：已授权本群文件编辑' : '：已关闭本群文件编辑授权'))
     } else if (action === 'title') {
       const title = clean(data.title, 60)
@@ -834,9 +860,10 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
         '分工：' + ((member.role ?? profile.role) || '无'),
         rules && '项目规则（优先于通用偏好）：\n' + rules,
         profile.preference && '通用偏好：\n' + profile.preference,
-        previous && (room.direct ? '本私聊近期消息：\n' : '本群近期消息：\n') + previous,
+        previous && (room.direct ? '本私聊近期消息：\n' : '本群近期消息：\n') + (assignment ? previous.slice(-4000) : previous),
         '本轮用户消息：\n' + text,
         assignment && '主管分工（只完成这项任务，回报结论与依据）：\n' + assignment,
+        assignment && '最后另起一行 CONDUCTOR_RESULT: submitted|failed|blocked|partial（只选一个；submitted 表示提交，非验收通过；权限拒绝为 blocked，部分完成为 partial）。仅报告实际证据，不重复代码。',
       ].filter(Boolean).join('\n\n')
       signal?.throwIfAborted()
       target.requestId ||= randomUUID()
@@ -854,10 +881,15 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       checkGrant()
       signal?.throwIfAborted()
       const managedRoom = ['codex', 'workbuddy'].includes(connection.agentId) && isManagedRoomDirectory(file, room)
-      const workbuddyEdit = managedRoom && workbuddyEditGranted(room, member, connection) &&
+      const workbuddyEdit = managedRoom && memberEditGranted(room, member, connection, 'workbuddy') &&
+        botOf(member.id)?.connectionId === connection.id && effectiveConnection.executable === connection.executable
+      const codexEdit = managedRoom && memberEditGranted(room, member, connection, 'codex') &&
         botOf(member.id)?.connectionId === connection.id && effectiveConnection.executable === connection.executable
       const output = (await cli.run({ connection: effectiveConnection, cwd: room.workerCwd, task, signal,
-        managedRoom, workbuddyEdit })).trim()
+        managedRoom, workbuddyEdit, codexEdit, onExecution: assignment ? (execution => {
+          target.execution = execution
+          save()
+        }) : undefined })).trim()
       return output || '（CLI 无文字输出）'
     } finally {
       runningCli.delete(key)
@@ -898,10 +930,13 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       coordination ? '你是主管。遇到需要不同分工的任务，使用 conductor_delegate 一次列出多个具体子任务（可附带 acceptanceCriteria 验收标准）。' +
         '工具会并行派工并返回成员的结果；若结果被截断可用 conductor_read_assignment 分页读取已保存的输出（最多约 2 万字，超长原文的其余部分不会保存）。' +
         reviewInstructions(coordination) +
-        '本条消息最多执行 ' + MAX_TASKS_PER_ROUND + ' 项分工（含返工）。请清晰汇总结果和未完成事项。小问题可直接回答。' +
+        '\n近期分工状态（如用户要求续做，仅处理未完成项，按 ID 可读取已保存结果）：' +
+        JSON.stringify(recentWork(room.rounds).slice(-12).map(({ id, name, goal, status, outcome, reviewStatus }) =>
+          ({ id, name, goal: clean(goal, 160), status, outcome, reviewStatus }))) + '\n' +
+        '本条消息预算：最多 ' + coordination.maxDelegateCalls + ' 轮派工、' + coordination.maxTasks + ' 项分工（含返工）。每次尽量并行，预留审查和复测预算。权限拒绝不应原样重试；按成员已知能力改派，禁止绕过审批。成员已交回不等于验收通过。达到上限时列出未完成项，下一条用户消息可继续，不必重做。小问题可直接回答。' +
         '本群可委派成员及 ID：' + JSON.stringify(roster(room).filter(bot => bot.id !== target.id)
-          .map(({ id, name, role }) => ({ id, name, role }))) : '',
-      assignment ? '你收到主管委派。只完成这项分工，将结论和依据交还主管：\n' + assignment : '',
+          .map(({ id, name, role, agentId, codexEdit, workbuddyEdit }) => ({ id, name, role, agentId, codexEdit, workbuddyEdit }))) : '',
+      assignment ? '你收到主管委派。只完成这项分工，将结论和依据交还主管：\n' + assignment + '\n最后另起一行 CONDUCTOR_RESULT: submitted|failed|blocked|partial（只选一个）。' : '',
       previous && (room.direct ? '近期私聊：\n' : '本群近期消息：\n') + previous,
     ].filter(Boolean).join('\n')
     const id = target.requestId ||= randomUUID()
@@ -1065,11 +1100,11 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       const existing = history.find(task => !task.parentTaskId && matches(task)) || history.findLast(matches)
       return { member, goal, existing, acceptanceCriteria: clean(input?.acceptanceCriteria, 2000), maxAttempts: input?.maxAttempts }
     })
-    coordination.calls = (coordination.calls || 0) + 1
-    if (coordination.calls > MAX_DELEGATE_CALLS) throw Error('本次群消息的派工已结束，请根据收到的结果汇总')
     const fresh = planned.filter(item => !item.existing)
-    if (history.length + fresh.length > MAX_TASKS_PER_ROUND) throw Error('本次群消息最多派出 ' + MAX_TASKS_PER_ROUND + ' 项分工')
+    if (fresh.length && (target.delegateCalls || 0) >= coordination.maxDelegateCalls) throw Error('本次群消息的派工已结束，请根据收到的结果汇总')
+    if (history.length + fresh.length > coordination.maxTasks) throw Error('本次群消息最多派出 ' + coordination.maxTasks + ' 项分工')
     if (fresh.length && target.assignmentsClosed) throw Error('本轮已停止新增派工，请汇总当前结果')
+    if (fresh.length) target.delegateCalls = (target.delegateCalls || 0) + 1
     const jobs = planned.map(({ member, goal, acceptanceCriteria, maxAttempts, existing }) => {
       if (existing) return latestSubmission(history, existing)
       const task = createTaskRecord({
@@ -1102,7 +1137,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
     if (!['queued', 'running'].includes(task.status)) return Promise.resolve()
     if (running.has(task.id)) return running.get(task.id)
     const work = runMemberSerialized(coordination, task.memberId, async () => {
-      if (task.status === 'done' || task.status === 'failed') return
+      if (!['queued', 'running'].includes(task.status)) return
       task.status = 'running'
       task.startedAt = Date.now()
       delete task.endedAt
@@ -1120,9 +1155,14 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
         const rawReply = await ask(room, task, message.content, references, combined, ctxHistory, null, assignmentText)
         task.originalReplyChars = rawReply.length
         task.reply = rawReply.slice(0, TASK_REPLY_STORAGE_LIMIT)
-        task.status = 'done'
+        const receipt = classifyTaskReply(rawReply)
+        Object.assign(task, receipt)
+        task.status = ['blocked', 'failed'].includes(receipt.outcome) ? 'failed' : 'done'
+        if (task.status === 'failed') task.error = receipt.outcome === 'blocked' ? '成员报告权限或依赖阻塞' : '成员报告任务失败'
       } catch (error) {
         task.status = 'failed'
+        task.outcome = combined.aborted ? 'cancelled' : 'failed'
+        task.evidence = 'execution-error'
         task.error = clean(error.summary || error.message, 300) || '执行中断'
         if (error.partialOutput) {
           task.originalReplyChars = error.partialOutput.length
@@ -1167,12 +1207,14 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
     if (['escalated', 'suggested', 'cli_confirmation'].includes(task.reviewStatus)) return stopped()
     if (verdict === 'approve') {
       task.reviewStatus = 'approved'
+      task.outcome = 'approved'
+      task.evidence = 'supervisor-review'
       task.reviewNote = reviewNote
       save()
       publish('[conductor-bot:' + target.id + ']: #\n\n' + formatReviewCard({ task, verdict: 'approved', reviewNote }))
       return JSON.stringify({ taskId: task.id, verdict: 'approved', attempt, maxAttempts: baseMax, reviewNote })
     }
-    const budgetReached = history.length >= MAX_TASKS_PER_ROUND
+    const budgetReached = history.length >= coordination.maxTasks || (target.delegateCalls || 0) >= coordination.maxDelegateCalls
     const assigneeId = input.reassignTo || task.memberId
     const isCli = botOf(assigneeId)?.kind === 'cli'
     const fixInstructions = clean(input.fixInstructions, 4000)
@@ -1203,6 +1245,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
     })
     if (isCli) reworkTask.cliReworkGrant = coordination.cliReworkGrant
     history.push(reworkTask)
+    target.delegateCalls = (target.delegateCalls || 0) + 1
     save()
     publish('[conductor-bot:' + target.id + ']: #\n\n' + formatReviewCard({
       task, verdict: 'rejected', reviewNote, nextTask: reworkTask,
@@ -1219,8 +1262,8 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
 
   function readAssignment(sessionId, input = {}) {
     if (!canDelegate(sessionId)) throw Error('只有正在处理群消息的主管可以读取分工完整结果')
-    const { target } = pending.get(sessionId).coordination
-    const task = (target.tasks || []).find(item => item.id === input.taskId)
+    const { room, target } = pending.get(sessionId).coordination
+    const task = (target.tasks || []).find(item => item.id === input.taskId) || recentWork(room.rounds).find(item => item.id === input.taskId)
     if (!task) throw Error('找不到对应的分工任务')
     return JSON.stringify(readTaskOutput(task, { offset: input.offset, limit: input.limit }))
   }
@@ -1238,7 +1281,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
       const leadId = admission?.leadId || room.leadId
       round = { key, text: text.slice(0, 20000),
         ...(!room.direct && (admission
-          ? { reviewMode: reviewModeOf(admission), reviewLimit: admission.reviewLimit || 1, cliReworkGrant: admission.cliReworkGrant }
+          ? { ...dispatchSettings(admission), reviewMode: reviewModeOf(admission), reviewLimit: admission.reviewLimit || 1, cliReworkGrant: admission.cliReworkGrant }
           : reviewSnapshot(room))),
         coordinatorId: ids.length === 1 && ids[0] === leadId ? leadId : undefined, targets: ids.map(id => ({ id, name: members.find(m => m.id === id).name })) }
       room.rounds.push(round)
@@ -1268,7 +1311,7 @@ export function createNativeGroups({ file, controller, catalog, legacy, modelInf
         const reviewMode = round.reviewMode ?? (round.reviewLimit ? 'auto' : 'summary')
         const coordination = !room.direct && round.coordinatorId === target.id && room.members.length > 1
           ? { room, target, message, references, signal, previous: delta, recent: previous, publish,
-              reviewMode, maxAttempts: round.reviewLimit || 1, cliReworkGrant: round.cliReworkGrant } : null
+              ...dispatchSettings(round), reviewMode, maxAttempts: round.reviewLimit || 1, cliReworkGrant: round.cliReworkGrant } : null
         const isCli = botOf(target.id)?.kind === 'cli'
         target.reply = (await ask(room, target, message.content, references, signal, isCli ? previous : delta, coordination)).slice(0, 20000)
         member.lastSeen = key

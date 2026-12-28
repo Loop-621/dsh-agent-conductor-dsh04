@@ -7,8 +7,37 @@
 
 export const DEFAULT_MAX_ATTEMPTS = 3
 export const MAX_ATTEMPTS_LIMIT = 5
-export const MAX_DELEGATE_CALLS = 4
+export const MAX_DELEGATE_CALLS = 4 // legacy / quick preset
 export const MAX_TASKS_PER_ROUND = 7
+export const DISPATCH_PRESETS = Object.freeze({
+  quick: { maxDelegateCalls: 4, maxTasks: 7 },
+  standard: { maxDelegateCalls: 8, maxTasks: 16 },
+  deep: { maxDelegateCalls: 16, maxTasks: 32 },
+})
+export function dispatchSettings(room = {}, changes = {}) {
+  const dispatchMode = changes.dispatchMode ?? room.dispatchMode ?? 'standard'
+  if (!Object.hasOwn(DISPATCH_PRESETS, dispatchMode) && dispatchMode !== 'custom') throw Error('未知调度模式')
+  if (dispatchMode !== 'custom') return { dispatchMode, ...DISPATCH_PRESETS[dispatchMode] }
+  const maxDelegateCalls = changes.maxDelegateCalls ?? room.maxDelegateCalls ?? 8
+  const maxTasks = changes.maxTasks ?? room.maxTasks ?? 16
+  if (!Number.isInteger(maxDelegateCalls) || maxDelegateCalls < 1 || maxDelegateCalls > 24 ||
+      !Number.isInteger(maxTasks) || maxTasks < 1 || maxTasks > 48) throw Error('调度预算须为 1–24 轮、1–48 项')
+  return { dispatchMode, maxDelegateCalls, maxTasks }
+}
+
+// A member receipt is a claim, not independent acceptance. An explicit
+// negative receipt or a narrowly matched denial must not look successful.
+export function classifyTaskReply(reply) {
+  const text = String(reply ?? '')
+  const marker = text.match(/(?:^|\n)CONDUCTOR_RESULT:\s*(submitted|failed|blocked|partial)\s*(?:\n|$)/i)
+  const claimed = marker?.[1].toLowerCase()
+  const denied = /(?:approval request failed|写入审批请求被拒绝|审批请求被拒绝|权限(?:策略)?拒绝|权限被拒)/i.test(text)
+  const negative = /(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:执行状态|状态|WorkBuddy 执行状态)(?:\*\*)?\s*[：:]?\s*(?:\*\*)?(?:失败|未通过|blocked|failed)/i.test(text)
+  if (claimed === 'blocked' || (negative && denied)) return { outcome: 'blocked', evidence: 'member-report' }
+  if (claimed === 'failed' || negative) return { outcome: 'failed', evidence: 'member-report' }
+  if (claimed === 'partial') return { outcome: 'partial', evidence: 'member-report' }
+  return { outcome: 'submitted', evidence: claimed ? 'member-report' : 'unverified' }
+}
 export const REPLY_PREVIEW_LIMIT = 4800
 export const TASK_REPLY_STORAGE_LIMIT = 20_000
 
@@ -111,6 +140,11 @@ export function serializeTaskResult(task) {
     name: task.name,
     goal: task.goal,
     status: task.status,
+    outcome: task.outcome || (task.status === 'done' ? 'submitted' : task.status),
+    evidence: task.evidence || 'unverified',
+    ...(task.execution ? { execution: task.execution } : {}),
+    ...(task.startedAt ? { startedAt: task.startedAt } : {}),
+    ...(task.endedAt ? { endedAt: task.endedAt, durationMs: task.endedAt - task.startedAt } : {}),
     attempt: task.attempt || 1,
     maxAttempts: task.maxAttempts || DEFAULT_MAX_ATTEMPTS,
     reviewStatus: task.reviewStatus || 'pending',
@@ -141,6 +175,7 @@ export function readTaskOutput(task, { offset = 0, limit = REPLY_PREVIEW_LIMIT }
     taskId: task.id,
     name: task.name,
     status: task.status,
+    outcome: task.outcome || (task.status === 'done' ? 'submitted' : task.status),
     reviewStatus: task.reviewStatus || 'pending',
     offset: start,
     limit: size,

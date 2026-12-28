@@ -913,9 +913,9 @@ export function apply(ctx) {
         const agent = AGENTS.find(entry => entry.id === connection.agentId)
         return probeAgentAvailability({ ...agent, argv: [connection.executable || agent.argv[0]] }, ctx.get('subprocess'))
       },
-      run({ connection, cwd, task, signal, managedRoom, workbuddyEdit }) {
+      run({ connection, cwd, task, signal, managedRoom, workbuddyEdit, codexEdit, onExecution }) {
         if (!cwd) throw Error('无法确定 CLI Bot 的会话工作目录')
-        return tool.execute({ agent: connection.agentId, task, timeoutMinutes: connection.timeoutMinutes }, { signal }, { connection, cwd, managedRoom, workbuddyEdit })
+        return tool.execute({ agent: connection.agentId, task, timeoutMinutes: connection.timeoutMinutes }, { signal }, { connection, cwd, managedRoom, workbuddyEdit, codexEdit, onExecution })
       },
     },
     projectWorkspace: id => resolveProjectWorkspace04(ctx.get('workspaceRegistry'), id),
@@ -974,7 +974,7 @@ export function apply(ctx) {
       kind: args?.dryRun === true ? 'read' : 'execute',
       rawInput: args,
     }),
-    async execute(args, exec, { connection, cwd: workingDirectory, managedRoom = false, workbuddyEdit = false } = {}) {
+    async execute(args, exec, { connection, cwd: workingDirectory, managedRoom = false, workbuddyEdit = false, codexEdit = false, onExecution } = {}) {
       if (typeof args?.task !== 'string' || args.task.trim() === '') {
         throw new Error('conductor_dispatch 需要非空 "task"。')
       }
@@ -998,6 +998,9 @@ export function apply(ctx) {
       // Keep Codex's existing sandbox, approval, model and authentication.
       if (connection && agent.id === 'codex' && managedRoom === true) {
         argv.splice(2, 0, '--skip-git-repo-check')
+        // Owner opt-in only, scoped to automatically managed group workdir.
+        // Do not disable approval or use danger-full-access.
+        if (connection.agentId === 'codex' && codexEdit === true) argv.splice(3, 0, '--sandbox', 'workspace-write')
       }
       if (connection?.agentId === 'workbuddy' && agent.id === 'workbuddy' &&
           managedRoom === true && workbuddyEdit === true) {
@@ -1023,9 +1026,19 @@ export function apply(ctx) {
       // Track every real dispatch for the 大肥鱼指挥官 panel; dry-runs are not runs.
       const run = store.begin({ agentId: agent.id, agentName: agent.name,
         task: connection ? 'CLI Bot 对话任务' : args.task, cwd, argv: connection ? [] : argv })
+      // Report the host process record, not model claims or inferred billing.
+      const reportExecution = () => {
+        if (typeof onExecution === 'function') onExecution({
+          runId: run.id, processStatus: run.status, exitCode: run.exitCode,
+          startedAt: run.startedAt, endedAt: run.endedAt, outputChars: run.outputChars,
+          requestedModel: connection?.model || null, tokenUsage: null, cost: null,
+        })
+      }
+      reportExecution()
       const subprocess = ctx.get('subprocess')
       if (!subprocess) {
         store.finish(run.id, 'failed', { error: '宿主 subprocess 服务不可用' })
+        reportExecution()
         throw new Error('宿主 subprocess 服务不可用')
       }
       let spawnArgv
@@ -1036,14 +1049,17 @@ export function apply(ctx) {
         const message = error instanceof Error ? error.message : String(error)
         if (exec.signal?.aborted || run.cancelRequested) {
           store.finish(run.id, 'cancelled')
+          reportExecution()
           throw new Error(run.cancelRequested ? `${agent.name} 已被指挥官面板终止。` : '已取消')
         }
         store.finish(run.id, 'failed', { error: message })
+        reportExecution()
         throw error
       }
       // Resolution can be asynchronous; do not start a CLI after cancellation.
       if (exec.signal?.aborted || run.cancelRequested) {
         store.finish(run.id, 'cancelled')
+        reportExecution()
         throw new Error(run.cancelRequested ? `${agent.name} 已被指挥官面板终止。` : '已取消')
       }
       if (!connection) store.setArgv(run.id, spawnArgv)
@@ -1059,6 +1075,7 @@ export function apply(ctx) {
         const message = error instanceof Error ? error.message : String(error)
         const detail = `${agent.name} 启动失败：${message}。安装：${agent.install}`
         store.finish(run.id, 'failed', { error: detail })
+        reportExecution()
         throw new Error(detail)
       }
       // Bound in-memory buffering without dropping the end of the stream: keep
@@ -1171,6 +1188,7 @@ export function apply(ctx) {
         throw error
       } finally {
         clearTimeout(timer)
+        reportExecution()
         if (onAbort) exec.signal?.removeEventListener?.('abort', onAbort)
       }
       const result = clipOutput(out, tail, total)
@@ -1187,7 +1205,7 @@ export function apply(ctx) {
         const reported = modelLine?.trim().slice(6).trim()
         return ['本次 CLI 调用模型参数：' + requested,
           'CLI 启动报告模型：' + (reported || '未取得（不是模型自报）'),
-          ...(agent.id === 'workbuddy' ? ['本次编辑授权：' + (managedRoom && workbuddyEdit ? 'acceptEdits' : '未额外授权')] : []),
+          ...(agent.id === 'workbuddy' ? ['本次编辑授权：' + (managedRoom && workbuddyEdit ? 'acceptEdits' : '未额外授权')] : ['本次编辑授权：' + (managedRoom && codexEdit ? 'workspace-write（保留审批）' : '未额外授权')]),
           result].join('\n\n')
       }
       return result

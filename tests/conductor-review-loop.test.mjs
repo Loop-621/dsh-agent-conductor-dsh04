@@ -185,7 +185,7 @@ test('a message shares a single budget across assignments, rework and reassignme
   const bot = async nickname => (await native.command('bot', { model: 'm', provider: 'p', nickname })).bot
   const lead = await bot('主管')
   for (let i = 1; i <= 6; i++) members.push((await bot('成员' + i)).id)
-  const { room } = await native.command('create', { title: '并行分工', leadId: lead.id, memberIds: members, autoReview: true })
+  const { room } = await native.command('create', { title: '并行分工', leadId: lead.id, memberIds: members, autoReview: true, dispatchMode: 'quick' })
   const output = (await sendGroupMessage(native, room.id, '请核对')).join('')
   assert.match(output, /交回现有结果/)
   assert.match(output, /本条消息的分工次数已用完/)
@@ -564,3 +564,94 @@ for (const duringProbe of [false, true]) {
     assert.equal(probes, duringProbe ? 1 : 0)
   })
 }
+
+test('04.4 standard budget permits the seven-stage real-world workflow; quick/custom remain bounded', async t => {
+  let workerId, firstTaskId, turn = 0, calls = 0
+  const { native } = createHarness(t, {
+    async onLead({ sessionId, native: n, instructions }) {
+      turn++
+      if (turn === 2) {
+        assert.match(instructions, new RegExp(firstTaskId))
+        const old = JSON.parse(n.readAssignment(sessionId, { taskId: firstTaskId }))
+        assert.match(old.content, /回执/)
+        return '续做完成'
+      }
+      assert.match(instructions, /最多 8 轮派工、16 项分工/)
+      for (let i = 0; i < 8; i++) {
+        const [task] = JSON.parse(await n.delegate(sessionId, [{ memberId: workerId, goal: '阶段' + i }]))
+        if (!i) firstTaskId = task.id
+        assert.equal(task.outcome, 'submitted')
+      }
+      await assert.rejects(n.delegate(sessionId, [{ memberId: workerId, goal: '超预算' }]), /派工已结束/)
+      // A cached receipt is not a new call and does not spend the budget.
+      const [cached] = JSON.parse(await n.delegate(sessionId, [{ memberId: workerId, goal: '阶段0' }]))
+      assert.equal(cached.id, firstTaskId)
+      return '完成'
+    },
+    async onMember() { calls++; return '回执\nCONDUCTOR_RESULT: submitted' },
+  })
+  const lead = (await native.command('bot', { model: 'm', provider: 'p', nickname: '主管' })).bot
+  workerId = (await native.command('bot', { model: 'm', provider: 'p', nickname: '执行' })).bot.id
+  const { room } = await native.command('create', { title: '标准', leadId: lead.id, memberIds: [workerId] })
+  assert.equal(room.maxDelegateCalls, 8)
+  assert.match((await sendGroupMessage(native, room.id, '测试', 'budget1')).join(''), /完成/)
+  assert.equal(calls, 8)
+  assert.match((await sendGroupMessage(native, room.id, '继续', 'budget2')).join(''), /续做完成/)
+  await assert.rejects(native.command('max-attempts', { roomId: room.id, dispatchMode: 'custom', maxDelegateCalls: 25 }), /调度预算/)
+  const custom = (await native.command('max-attempts', { roomId: room.id, dispatchMode: 'custom', maxDelegateCalls: 2, maxTasks: 3 })).room
+  assert.equal(custom.maxTasks, 3)
+  assert.equal(custom.maxDelegateCalls, 2)
+})
+
+test('04.4 CLI process completion does not turn an explicit failure into a successful assignment', async t => {
+  let workerId, calls = 0
+  const { native } = createHarness(t, {
+    async onLead({ sessionId, native: n }) {
+      const [failed] = JSON.parse(await n.delegate(sessionId, [{ memberId: workerId, goal: '写文件' }]))
+      assert.equal(failed.status, 'failed')
+      assert.equal(failed.outcome, 'blocked')
+      assert.equal(failed.execution.exitCode, 0)
+      const [partial] = JSON.parse(await n.delegate(sessionId, [{ memberId: workerId, goal: '补充' }]))
+      assert.equal(partial.outcome, 'partial')
+      return '如实汇总'
+    },
+    async onCli(req) {
+      req.onExecution({ runId: 'crew-001', processStatus: 'done', exitCode: 0, tokenUsage: null, cost: null })
+      return ++calls === 1 ? '**状态：失败**，approval request failed' : '写入成功，测试未运行\nCONDUCTOR_RESULT: partial'
+    },
+  })
+  const lead = (await native.command('bot', { model: 'm', provider: 'p', nickname: '主管' })).bot
+  const { connection } = await native.command('cli-save', { agentId: 'codex' })
+  workerId = (await native.command('bot', { kind: 'cli', connectionId: connection.id, nickname: '执行' })).bot.id
+  const { room } = await native.command('create', { title: '回执', leadId: lead.id, memberIds: [workerId] })
+  assert.match((await sendGroupMessage(native, room.id, '执行')).join(''), /如实汇总/)
+  const work = (await native.command('view', { roomId: room.id })).room.work
+  assert.equal(work[0].outcome, 'blocked')
+  assert.equal(work[1].outcome, 'partial')
+})
+
+test('04.4 Codex edit grant is off by default, member/room scoped and revoked when executable changes', async t => {
+  let workerId
+  const seen = []
+  const { native } = createHarness(t, {
+    async onLead({ sessionId, native: n }) {
+      await n.delegate(sessionId, [{ memberId: workerId, goal: '写入' }])
+      return '完成'
+    },
+    async onCli(req) { seen.push(req); return '提交' },
+  })
+  const lead = (await native.command('bot', { model: 'm', provider: 'p', nickname: '主管' })).bot
+  const { connection } = await native.command('cli-save', { agentId: 'codex' })
+  workerId = (await native.command('bot', { kind: 'cli', connectionId: connection.id, nickname: '执行' })).bot.id
+  const make = title => native.command('create', { title, leadId: lead.id, memberIds: [workerId] })
+  const { room } = await make('一')
+  const { room: other } = await make('二')
+  assert.equal(room.members.find(m => m.id === workerId).codexEdit, false)
+  await native.command('codex-edit', { roomId: room.id, id: workerId, enabled: true })
+  await sendGroupMessage(native, room.id, '执行', 'grant1')
+  await sendGroupMessage(native, other.id, '执行', 'grant2')
+  assert.equal(seen[0].codexEdit, true)
+  assert.equal(seen[1].codexEdit, false)
+  await native.command('cli-save', { ...connection, executable: '/new/codex' })
+  assert.equal((await native.command('view', { roomId: room.id })).room.members.find(m => m.id === workerId).codexEdit, false)
+})

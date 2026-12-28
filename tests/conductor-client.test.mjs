@@ -780,7 +780,7 @@ test('work cards group reassignments and count the latest submission using the t
   const progress = () => header().find(node => node.type === 'b').children[0]
   const includes = label => Boolean(work().find(node => node.children.includes(label)))
   assert.equal(work().all(node => node.props.className === 'dshc-duty-receipt').length, 2)
-  assert.equal(progress(), '1/2')
+  assert.equal(progress(), '0/2')
   assert.ok(includes('待审查'))
   assert.ok(includes('第 2/3 次提交'))
   assert.ok(includes('需要来源'))
@@ -790,13 +790,13 @@ test('work cards group reassignments and count the latest submission using the t
   room.autoReview = true
   second.reviewStatus = 'escalated'
   assert.ok(includes('已到上限'))
-  assert.equal(progress(), '1/2')
+  assert.equal(progress(), '0/2')
   second.reviewStatus = 'approved'
   second.reviewNote = '引文正确'
   assert.ok(includes('已通过'))
   assert.ok(!includes('上次退回原因'))
   assert.ok(includes('引文正确'))
-  assert.equal(progress(), '2/2')
+  assert.equal(progress(), '1/2')
   room.work = [second]
   assert.equal(progress(), '1/1')
   assert.ok(includes('第 2/3 次提交'))

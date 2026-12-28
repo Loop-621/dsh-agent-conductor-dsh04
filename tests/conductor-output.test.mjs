@@ -401,3 +401,18 @@ test('bundle: Codex model metadata distinguishes explicit request and launch hea
   assert.match(unknown, /CLI 默认（未传入模型参数）/)
   assert.match(unknown, /启动报告模型：未取得/)
 })
+
+test('04.4 Codex scoped edit opt-in uses workspace-write without disabling approval, with process receipt', async () => {
+  const { state, tool } = loadIndexTool()
+  state.subprocess = fakeSubprocess(['done'])
+  const connection = { agentId: 'codex', executable: '/test/codex', model: 'test-model' }
+  const args = { agent: 'codex', task: 'hello' }
+  const records = []
+  await tool.execute(args, EXEC, { connection, cwd: '/test/room', managedRoom: true, codexEdit: true, onExecution: r => records.push(r) })
+  assert.deepEqual(state.subprocess.spec.argv, ['/test/codex', 'exec', '--skip-git-repo-check', '--sandbox', 'workspace-write', '-m', 'test-model', 'hello'])
+  assert.equal(records.at(-1).exitCode, 0)
+  assert.equal(records.at(-1).tokenUsage, null)
+  assert.equal(records.at(-1).processStatus, 'done')
+  await tool.execute(args, EXEC, { connection, cwd: '/test/project', codexEdit: true })
+  assert.equal(state.subprocess.spec.argv.includes('--sandbox'), false)
+})
