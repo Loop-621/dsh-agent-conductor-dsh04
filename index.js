@@ -18,6 +18,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSyn
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { parseOpenCodeModels } from './conductor-operations.js'
 import { createRunStore, normalizeHistoryLimit } from './conductor-store.js'
 import { createGroupStore } from './conductor-groups.js'
 import { createLeadDelivery } from './conductor-lead.js'
@@ -34,7 +35,7 @@ const AGENTS = [
   { id: 'codex', name: 'Codex', argv: ['codex', 'exec', '{task}'], install: 'npm i -g @openai/codex（或软链已有 codex-cli：ln -s ~/.codex/plugins/.plugin-appserver/codex ~/.local/bin/codex）' },
   { id: 'claude-code', name: 'Claude Code', argv: ['claude', '-p', '{task}', '--output-format', 'text'], install: 'npm i -g @anthropic-ai/claude-code' },
   { id: 'trae', name: 'TraeCode', argv: ['traecli', 'exec', '{task}'], install: 'TraeCode CLI：https://docs.trae.cn/cli_command-line-parameters' },
-  { id: 'opencode', name: 'OpenCode', argv: ['opencode', 'run', '{task}'], install: 'npm i -g opencode-ai' },
+  { id: 'opencode', name: 'OpenCode', argv: ['opencode', 'run', '{task}'], modelsArgv: ['opencode', 'models'], install: 'npm i -g opencode-ai' },
   { id: 'gemini', name: 'Gemini CLI', argv: ['gemini', '-p', '{task}'], install: 'npm i -g @google/gemini-cli' },
   { id: 'antigravity', name: 'Antigravity CLI', argv: ['agy', '-p', '{task}'], modelsArgv: ['agy', 'models'], install: '见 https://antigravity.google/docs/cli/reference/（安装后执行 agy login）' },
   { id: 'cursor', name: 'Cursor CLI', argv: ['cursor-agent', '-p', '{task}'], install: 'cursor.com/install' },
@@ -201,11 +202,15 @@ function resolveCwd(exec) {
  * ~/.codex/config.toml, which may name a model the current account cannot use;
  * CONDUCTOR_CODEX_MODEL overrides it without touching that file.
  */
-function buildArgv(agent, task, env = process.env) {
+export function buildArgv(agent, task, env = process.env) {
   const argv = agent.argv.map((a) => a.split('{task}').join(task))
   if (agent.id === 'codex') {
     const model = env?.CONDUCTOR_CODEX_MODEL?.trim()
     if (model) argv.splice(2, 0, '-m', model) // codex exec -m <model> <task>
+  } else if (agent.id === 'opencode') {
+    const model = env?.CONDUCTOR_OPENCODE_MODEL?.trim()
+    if (model && !/^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._:/-]*$/i.test(model)) throw Error('无效的 OpenCode provider/model ID')
+    if (model) argv.splice(2, 0, '--model', model)
   } else if (agent.id === 'gemini') {
     const model = env?.CONDUCTOR_GEMINI_MODEL?.trim()
     if (model) argv.splice(1, 0, '-m', model) // gemini -m <model> -p <task>
@@ -357,7 +362,7 @@ function describeModelProbeException(agent, error) {
   if (/未安装|不在 PATH|ENOENT|not found|cannot find|not installed/i.test(message)) {
     return `未找到 ${agent.name} 可执行文件，请确认已安装并在 PATH 中`
   }
-  return `无法获取 ${agent.name} 模型列表，请手动输入模型名称`
+  return `无法获取 ${agent.name} 模型列表，可保留默认或稍后刷新`
 }
 
 function classifyModelProbeFailure(agent, stdout, stderr, outcome, error) {
@@ -370,7 +375,7 @@ function classifyModelProbeFailure(agent, stdout, stderr, outcome, error) {
   }
   if (outcome?.signal) return `${agent.name} 模型探测进程被终止（${outcome.signal}）`
   if (typeof outcome?.exitCode === 'number') return `获取 ${agent.name} 模型列表失败（退出码 ${outcome.exitCode}），请检查登录状态或手动输入`
-  return `获取 ${agent.name} 模型列表失败，请手动输入模型名称`
+  return `获取 ${agent.name} 模型列表失败，可保留默认或稍后刷新`
 }
 
 /**
@@ -462,8 +467,8 @@ export async function probeCliModels(agent, {
         try { child.terminate?.() } catch { /* process already gone */ }
         return modelProbeFailure(agent, classifyModelProbeFailure(agent, out.text, err.text, settled.outcome, settled.error))
       }
-      const models = parseAgyModelsOutput(out.text)
-      if (models.length === 0) return modelProbeFailure(agent, `未从 ${agent.name} 输出中解析到模型，请手动输入模型名称`)
+      const models = agent.id === 'opencode' ? parseOpenCodeModels(out.text) : parseAgyModelsOutput(out.text)
+      if (models.length === 0) return modelProbeFailure(agent, `未从 ${agent.name} 输出中解析到模型，可保留默认或稍后刷新`)
       return { ok: true, supported: true, source: 'live', fetchedAt: new Date().toISOString(), models }
     } catch (error) {
       if (timer) clearTimeout(timer)
@@ -988,6 +993,7 @@ export function apply(ctx) {
       }
       let argv = buildArgv(agent, args.task, connection ? {
         CONDUCTOR_CODEX_MODEL: connection.model,
+        CONDUCTOR_OPENCODE_MODEL: connection.model,
         CONDUCTOR_WORKBUDDY_MODEL: connection.model,
         CONDUCTOR_GEMINI_MODEL: connection.model,
         CONDUCTOR_AGY_MODEL: connection.model,
@@ -1258,6 +1264,7 @@ export function apply(ctx) {
             memberId: { type: 'string', description: '本群可委派成员的 ID' },
             goal: { type: 'string', description: '该成员要完成的一项具体任务' },
             acceptanceCriteria: { type: 'string', description: '可选：该任务的明确验收标准，用于后续核验' },
+            writePaths: { type: 'array', maxItems: 32, items: {type:'string'}, description: '写入任务声明群目录相对路径；只读省略。并行重叠声明将拒绝（非系统文件锁）' },
             maxAttempts: { type: 'integer', minimum: 1, maximum: 5, description: '可选：本项提交次数上限（含首稿），只能调低本群上限。' },
           } },
         },

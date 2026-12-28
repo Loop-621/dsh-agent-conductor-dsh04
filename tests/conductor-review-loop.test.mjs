@@ -655,3 +655,75 @@ test('04.4 Codex edit grant is off by default, member/room scoped and revoked wh
   await native.command('cli-save', { ...connection, executable: '/new/codex' })
   assert.equal((await native.command('view', { roomId: room.id })).room.members.find(m => m.id === workerId).codexEdit, false)
 })
+
+test('04.5 control, free-only policy and serial constraint are enforced by native delegation', async t => {
+  let workerId, otherId, roomId, calls=0
+  const {native} = createHarness(t, {
+    async onLead({sessionId,native:n,instructions}) {
+      assert.match(instructions,/项目记忆.*参考资料/)
+      const assignment=[{memberId:workerId,goal:'测试'}]
+      await n.command('operations',{roomId,dispatchControl:'paused'})
+      await assert.rejects(n.delegate(sessionId,assignment), /暂停或停止/)
+      await n.command('operations',{roomId,dispatchControl:'running',costPolicy:'free-only'})
+      await assert.rejects(n.delegate(sessionId,assignment),/仅免费/)
+      await n.command('operations',{roomId,costPolicy:'balanced',workflowMode:'parallel'})
+      await assert.rejects(n.delegate(sessionId,[{...assignment[0],writePaths:['test.py']},{memberId:otherId,goal:'第二项',writePaths:['TEST.py']}]),/并行写入冲突/)
+      await n.command('operations',{roomId,costPolicy:'balanced',workflowMode:'serial'})
+      await assert.rejects(n.delegate(sessionId,[...assignment,{memberId:otherId,goal:'第二项'}]),/串行/)
+      await n.delegate(sessionId,assignment)
+      return '完成'
+    },
+    async onMember({instructions}) { assert.match(instructions,/用户保存的项目记忆/);calls++;return '成功\nCONDUCTOR_RESULT: submitted' }
+  })
+  const lead=(await native.command('bot',{model:'m',provider:'p',nickname:'主管'})).bot
+  workerId=(await native.command('bot',{model:'m',provider:'p',nickname:'成员'})).bot.id
+  otherId=(await native.command('bot',{model:'m',provider:'p',nickname:'另一个'})).bot.id
+  const {room}=await native.command('create',{title:'04.5',leadId:lead.id,memberIds:[workerId,otherId]})
+  roomId=room.id
+  await native.command('memory',{roomId:room.id,memory:'记忆测试'})
+  const capabilities=(await native.command('capability-check',{roomId:room.id})).room.capabilities
+  assert.ok(capabilities.every(c=>c.status==='configured' && c.evidence==='connection-only'))
+  const chunks=await sendGroupMessage(native,room.id,'测试')
+  assert.equal(calls,1,chunks.join(''))
+  const view=(await native.command('view',{roomId:room.id})).room
+  assert.equal(view.memory,'记忆测试')
+  assert.equal(view.memberStats[0].total,1)
+  assert.equal(view.work[0].roundIndex,1)
+})
+
+test('04.5 stop forwards abort to running delegated CLI, preserves cancelled history, and resume allows fresh work', async t => {
+  let workerId, roomId, start, calls=0
+  const started = new Promise(resolve=>start=resolve)
+  const {native}=createHarness(t,{
+    async onLead({sessionId,native:n}) {
+      const result=JSON.parse(await n.delegate(sessionId,[{memberId:workerId,goal:'执行'}]))
+      return result[0].outcome
+    },
+    async onCli({signal}) {
+      calls++
+      if(calls>1) return '已完成\nCONDUCTOR_RESULT: submitted'
+      start()
+      return new Promise((resolve,reject)=>{
+        if(signal.aborted) reject(signal.reason)
+        else signal.addEventListener('abort',()=>reject(signal.reason),{once:true})
+      })
+    },
+  })
+  const lead=(await native.command('bot',{model:'m',provider:'p',nickname:'主管'})).bot
+  const connection=(await native.command('cli-save',{agentId:'codex',name:'Codex'})).connection
+  workerId=(await native.command('bot',{kind:'cli',nickname:'执行者',connectionId:connection.id})).bot.id
+  const {room}=await native.command('create',{title:'停止测试',leadId:lead.id,memberIds:[workerId]})
+  roomId=room.id
+  const first=sendGroupMessage(native,roomId,'执行','stop-first')
+  await started
+  await native.command('operations',{roomId,dispatchControl:'stopped'})
+  await first
+  let view=(await native.command('view',{roomId})).room
+  assert.equal(view.dispatchControl,'stopped')
+  assert.equal(view.work[0].outcome,'cancelled')
+  await native.command('operations',{roomId,dispatchControl:'running'})
+  await sendGroupMessage(native,roomId,'续做','stop-second')
+  view=(await native.command('view',{roomId})).room
+  assert.equal(calls,2)
+  assert.equal(view.work.at(-1).outcome,'submitted')
+})

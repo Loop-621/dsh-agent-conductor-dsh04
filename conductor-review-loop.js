@@ -29,7 +29,7 @@ export function dispatchSettings(room = {}, changes = {}) {
 // negative receipt or a narrowly matched denial must not look successful.
 export function classifyTaskReply(reply) {
   const text = String(reply ?? '')
-  const marker = text.match(/(?:^|\n)CONDUCTOR_RESULT:\s*(submitted|failed|blocked|partial)\s*(?:\n|$)/i)
+  const marker = text.match(/(?:^|\n)CONDUCTOR_RESULT:[ \t]*(submitted|failed|blocked|partial)[ \t]*(?:\n|$)/i) || text.match(/[；;][ \t]*CONDUCTOR_RESULT:[ \t]*(submitted|failed|blocked|partial)\s*$/i)
   const claimed = marker?.[1].toLowerCase()
   const denied = /(?:approval request failed|写入审批请求被拒绝|审批请求被拒绝|权限(?:策略)?拒绝|权限被拒)/i.test(text)
   const negative = /(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:执行状态|状态|WorkBuddy 执行状态)(?:\*\*)?\s*[：:]?\s*(?:\*\*)?(?:失败|未通过|blocked|failed)/i.test(text)
@@ -150,6 +150,7 @@ export function serializeTaskResult(task) {
     reviewStatus: task.reviewStatus || 'pending',
     ...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
     ...(task.acceptanceCriteria ? { acceptanceCriteria: task.acceptanceCriteria } : {}),
+    ...(task.writePaths?.length ? {writePaths:task.writePaths} : {}),
     ...(task.reviewNote ? { reviewNote: task.reviewNote } : {}),
     ...(task.fixInstructions ? { fixInstructions: task.fixInstructions } : {}),
     reply: previewTruncated

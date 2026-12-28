@@ -122,6 +122,13 @@ window.__ModuleLoader__.load({
       "例如小审": "e.g. Reviewer",
       "推理强度": "Reasoning effort",
       "模型默认": "Model default",
+      "模型选择": "Model selection",
+      "免费": "Free",
+      "订阅": "Subscription",
+      "按量付费": "Pay per use",
+      "未知": "Unknown",
+      "跟随 CLI 默认模型": "Follow CLI default model",
+      "已保存/未验证": "Saved / unverified",
       "默认（CLI 自行决定）": "Default (CLI decides)",
       "沿用连接默认": "Use connection default",
       "自定义输入…": "Custom input…",
@@ -129,8 +136,8 @@ window.__ModuleLoader__.load({
       "正在刷新模型…": "Refreshing models…",
       "刷新模型": "Refresh models",
       "路径已更改，点击「刷新模型」读取新列表。": "Path changed. Click “Refresh models” to load the new list.",
-      "未能自动获取模型列表，可手动输入": "Could not load models automatically. You can enter one manually.",
-      "可继续手动输入": "You can still enter a model manually.",
+      "未能自动获取模型列表，可保留默认或稍后刷新": "Could not load models automatically. Keep the default or refresh later.",
+      "可保留默认或稍后刷新": "Keep the default or refresh later.",
       "{effort}（不兼容）": "{effort} (unsupported)",
       "{model} 不支持连接默认的 {effort}。派工时将使用模型默认强度。": "{model} does not support the connection’s {effort} setting. Tasks will use the model’s default effort.",
       "{model} 不支持 {effort}。建议选择其他强度或清空。保留此设置仍会发送 {effort}，任务可能失败。": "{model} does not support {effort}. Choose another effort or clear the override. Keeping it sends {effort} and may cause the task to fail.",
@@ -1874,6 +1881,13 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
     const botLabel = bot => bot.name || [bot.nickname, bot.modelName || bot.model].filter(Boolean).join('-')
     const workspaceLabel = workspace => workspace?.title === 'default-workspace' ? t('默认工作区') : workspace?.title || workspace?.path
     const option = (value, label) => h('option', { key: value, value }, label)
+    const feeLabel = fee => t(({ free: '免费', subscription: '订阅', metered: '按量付费', unknown: '未知' })[fee] || '未知')
+    const modelFee = (item, connection) => item.billing === 'free' || (connection?.agentId === 'opencode' && /^opencode\/[a-z0-9._-]+-free$/i.test(item.id || '')) ? 'free' : connection?.billingByModel?.[item.id] || (connection?.billingModel === item.id ? connection.billing : item.billing)
+    const modelOptions = (items, current, connection) => [
+      ...items.map(item => option(item.id, (item.label || item.id) + ' · ' + feeLabel(modelFee(item, connection)))),
+      ...(current && current !== '__cli_default__' && !items.some(item => item.id === current)
+        ? [option(current, current + ' · ' + feeLabel(modelFee({ id: current }, connection)) + ' · ' + t('已保存/未验证'))] : []),
+    ]
     const roomChanges = new Set()
 
     // Shared by the CLI connection editor and the CLI Bot form. Only agents
@@ -1899,9 +1913,9 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
           setState(previous => {
             const base = previous.scope === scope ? previous : { scope, models: [], loaded: false, error: '' }
             const failed = !result || result.ok === false
-            const fallback = t('未能自动获取模型列表，可手动输入')
+            const fallback = t('未能自动获取模型列表，可保留默认或稍后刷新')
             const reason = failed
-              ? (typeof result?.error === 'string' && result.error ? `${result.error} · ${t('可继续手动输入')}` : fallback)
+              ? (typeof result?.error === 'string' && result.error ? `${result.error} · ${t('可保留默认或稍后刷新')}` : fallback)
               : ''
             return { ...base, scope, models: failed ? base.models : Array.isArray(result.models) ? result.models : [],
               loading: false, loaded: true, error: reason }
@@ -1912,7 +1926,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
           setState(previous => {
             const base = previous.scope === scope ? previous : { scope, models: [], loaded: false, error: '' }
             return { ...base, scope, models: base.models, loading: false, loaded: true,
-              error: message ? `${t('未能自动获取模型列表，可手动输入')}（${message}）` : t('未能自动获取模型列表，可手动输入') }
+              error: message ? `${t('未能自动获取模型列表，可保留默认或稍后刷新')}（${message}）` : t('未能自动获取模型列表，可保留默认或稍后刷新') }
           })
         }
       }
@@ -2105,7 +2119,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
               ...items.map(item => h('button', { type: 'button', key: item.id, className: 'dshc-directory-row',
                 'aria-pressed': JSON.stringify([item.provider, item.id]) === selection, onClick: () => select(item) },
                 h(ModelIcon, { model: item }),
-                h('span', { className: 'dshc-row-copy' }, h('strong', null, item.name), item.name !== item.id && h('small', null, item.id)))))),
+                h('span', { className: 'dshc-row-copy' }, h('strong', null, item.name + ' · ' + feeLabel(item.billing)), item.name !== item.id && h('small', null, item.id)))))),
             matches.length === 0 && h('p', null, catalog.length || partial ? t('没有匹配的模型') : t('请先在 DSH 设置中配置模型连接')),
             matches.length > 60 && h('p', null, t('输入型号或连接名称可缩小范围')))))
     }
@@ -2172,7 +2186,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
       const [nickname, setNickname] = React.useState(bot?.nickname || '')
       const [editingAvatar, setEditingAvatar] = React.useState(false)
       const [effort, setEffort] = React.useState(bot?.reasoningEffort || '')
-      const [cliModel, setCliModel] = React.useState(bot?.cliModel || '')
+      const [cliModel, setCliModel] = React.useState(bot?.cliUseDefault ? '__cli_default__' : bot?.cliModel || '')
       const [connectionId, setConnection] = React.useState(bot?.connectionId || initialConnection?.id || '')
       const [customModel, setCustomModel] = React.useState(false)
       const [effortNotice, setEffortNotice] = React.useState(false)
@@ -2182,10 +2196,9 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
       const discovery = useCliModelDiscovery({ enabled: kind === 'cli' && cliAgent?.modelsDiscovery === true && Boolean(connection),
         agentId: connection?.agentId || '', connectionId: connection?.id || '', executable: connection?.executable || '' })
       const modelIsCustom = customModel || (cliModel !== '' && !discovery.models.some(item => item.id === cliModel))
-      const cliModelSelectValue = modelIsCustom ? '__custom__' : cliModel
+      const cliModelSelectValue = cliModel
       const updateCliModel = (value, typing = false) => {
-        if (!typing && value === '__custom__') { setCustomModel(true); setEffortNotice(false); return }
-        setCustomModel(typing)
+        setCustomModel(false)
         setCliModel(value)
         const reset = !typing && Boolean(effort) && !cliEffortChoices(discovery, value || connection?.model).includes(effort)
         if (reset) setEffort('')
@@ -2201,7 +2214,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
         if (!model && !connection) return
         const fields = Object.fromEntries(new FormData(event.currentTarget))
         const result = await run('bot', { ...fields, kind, nickname, id: bot?.id, provider: model?.provider, model: model?.id, connectionId: connection?.id,
-          cliModel, reasoningEffort: effort, avatar: appearance.avatar, avatarImage: appearance.image, avatarFrom: appearance.avatarFrom })
+          cliModel: cliModel === '__cli_default__' ? '' : cliModel, cliUseDefault: cliModel === '__cli_default__', catalogSelection: true, reasoningEffort: effort, avatar: appearance.avatar, avatarImage: appearance.image, avatarFrom: appearance.avatarFrom })
         if (result) close(result.bot)
       }
       return h(React.Fragment, null,
@@ -2237,39 +2250,19 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
                 setEffortNotice(false)
               } },
                 option('', t('选择已保存的连接')), ...connections.map(c => option(c.id, c.name)))),
-              ['codex', 'gemini', 'antigravity', 'workbuddy'].includes(connection?.agentId) && h(React.Fragment, null,
-                h('label', null,
-                  t(connection.agentId === 'gemini' ? 'Gemini 模型或思考别名（可选）' : connection.agentId === 'antigravity' ? '模型（可选）' : connection.agentId === 'workbuddy' ? 'WorkBuddy 模型（可选）' : 'Codex 模型（可选）'),
-                  discovery.models.length > 0
-                    ? h(React.Fragment, null,
-                      h('select', { name: 'cliModel', value: cliModelSelectValue, onChange: e => updateCliModel(e.target.value) },
-                        option('', t('沿用连接默认')),
-                        ...discovery.models.map(item => option(item.id, item.label || item.id)),
-                        option('__custom__', t('自定义输入…'))),
-                      modelIsCustom && h('input', {
-                        name: 'cliModel', value: cliModel, onChange: e => updateCliModel(e.target.value, true), maxLength: 160,
-                        placeholder: t('自定义输入…'),
-                      }))
-                    : h('input', {
-                      name: 'cliModel',
-                      value: cliModel,
-                      onChange: e => setCliModel(e.target.value),
-                      maxLength: 160,
-                      placeholder: connection.agentId === 'gemini'
-                        ? t('留空跟随连接默认；可填 pro / flash 或 settings.json 自定义别名')
-                        : connection.agentId === 'antigravity'
-                          ? t('留空跟随连接默认；如 gemini-4-neon')
-                          : t('留空跟随连接默认'),
-                    }),
+              connection && h(React.Fragment, null,
+                h('label', null, t('模型选择'),
+                  h('select', { name: 'cliModel', value: cliModelSelectValue, onChange: e => updateCliModel(e.target.value) },
+                    option('', t('沿用连接默认') + (connection.model ? ' (' + connection.model + ')' : '') + ' · ' + feeLabel(modelFee({id: connection.model}, connection))),
+                    option('__cli_default__', t('跟随 CLI 默认模型') + ' · ' + feeLabel('unknown')),
+                    ...modelOptions(discovery.models, cliModel, connection)),
                   cliAgent?.modelsDiscovery === true && h('button', {
                     type: 'button', className: 'dshc-text-btn', disabled: discovery.loading, onClick: () => discovery.refresh(),
                   }, discovery.loading ? t('正在刷新模型…') : t('刷新模型'))),
+                !cliAgent?.modelsDiscovery && h('small', null, t('此 CLI 暂无可靠模型枚举接口，可沿用已配置连接或 CLI 默认。')),
                 discovery.error && h('p', { role: 'alert', className: 'dshc-group-error' }, discovery.error)),
-              ['codex', 'workbuddy'].includes(connection?.agentId) && h('p', { className: 'dshc-dialog-note' },
-                t('本次配置的模型参数：') + (cliModel.trim() || connection.model?.trim() || t('CLI 默认（未指定）')) +
-                ' · ' + t('请使用本机 CLI 的 /model 中显示的准确模型 ID；参数不等于服务端实际模型。')),
               connection?.agentId === 'antigravity' && renderCliEffort({
-                discovery, connection, model: cliModel, custom: modelIsCustom, effort, reset: effortNotice,
+                discovery, connection: cliModel === '__cli_default__' ? { ...connection, model: '', effort: '' } : connection, model: cliModel === '__cli_default__' ? '' : cliModel, custom: modelIsCustom, effort, reset: effortNotice,
                 onChange: value => { setEffort(value); setEffortNotice(false) },
               }),
               h('p', { className: 'dshc-dialog-note' }, t('CLI Bot 可作为普通成员被 @ 或由主管派工。任务文字会交给所选 CLI。')),
@@ -2432,6 +2425,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
       const [agentId, setAgent] = React.useState(focusAgent || '')
       const [checks, setChecks] = React.useState({})
       const [model, setModel] = React.useState('')
+      const [billing, setBilling] = React.useState('unknown')
       const [effort, setEffort] = React.useState('')
       const [executable, setExecutable] = React.useState('')
       const [customModel, setCustomModel] = React.useState(false)
@@ -2444,11 +2438,11 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
         connectionId: pathChanged ? '' : editor?.id || '', manual: pathChanged,
       })
       const modelIsCustom = customModel || (model !== '' && !discovery.models.some(item => item.id === model))
-      const modelSelectValue = modelIsCustom ? '__custom__' : model
+      const modelSelectValue = model
       const updateModel = (value, typing = false) => {
-        if (!typing && value === '__custom__') { setCustomModel(true); setEffortNotice(false); return }
-        setCustomModel(typing)
+        setCustomModel(false)
         setModel(value)
+        setBilling(editor?.billingByModel?.[value] || (editor?.billingModel === value ? editor.billing : 'unknown'))
         const reset = !typing && Boolean(effort) && !cliEffortChoices(discovery, value).includes(effort)
         if (reset) setEffort('')
         setEffortNotice(reset)
@@ -2456,6 +2450,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
       const start = connection => {
         setAgent(connection?.agentId || focusAgent || cliAgents[0]?.id || '')
         setModel(connection?.model || '')
+        setBilling(connection?.billing || 'unknown')
         setEffort(connection?.effort || '')
         setExecutable(connection?.executable || '')
         setCustomModel(false)
@@ -2465,7 +2460,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
       const save = async event => {
         event.preventDefault()
         const fields = Object.fromEntries(new FormData(event.currentTarget))
-        const payload = { ...fields, id: editor.id, agentId, timeoutMinutes: Number(fields.timeoutMinutes) }
+        const payload = { ...fields, id: editor.id, agentId, model, billing, catalogSelection: true, timeoutMinutes: Number(fields.timeoutMinutes) }
         if (discoveryEnabled) {
           payload.model = model
           payload.effort = agentId === 'antigravity' ? effort : ''
@@ -2511,6 +2506,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
             h('fieldset', { disabled: busy, className: 'dshc-profile-form' },
               h('label', null, 'CLI', h('select', { value: agentId, disabled: Boolean(editor.id || focusAgent), onChange: e => {
                 setAgent(e.target.value)
+                setBilling('unknown')
                 setExecutable('')
                 setModel('')
                 setEffort('')
@@ -2519,30 +2515,23 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
               } },
                 ...cliAgents.map(item => option(item.id, item.name)))),
               h('label', null, t('连接名称'), h('input', { name: 'name', defaultValue: editor.name, maxLength: 60, placeholder: agent?.name })),
-              h('label', null, t('可执行文件路径（可选）'), h('input', { name: 'executable', value: executable, onChange: e => { setExecutable(e.target.value); setEffortNotice(false) }, placeholder: t('留空，从 PATH 查找 ') + (agent?.bin || '') })),
+              h('label', null, t('可执行文件路径（可选）'), h('input', { name: 'executable', value: executable, onChange: e => { setExecutable(e.target.value); setBilling('unknown'); setEffortNotice(false) }, placeholder: t('留空，从 PATH 查找 ') + (agent?.bin || '') })),
               discoveryEnabled && pathChanged && !discovery.loaded && !discovery.loading &&
                 h('p', { role: 'status', className: 'dshc-dialog-note' }, t('路径已更改，点击「刷新模型」读取新列表。')),
               h('label', null, t('默认任务时限'), h('select', { name: 'timeoutMinutes', defaultValue: editor.timeoutMinutes || 30 },
                 ...[30, 60, 120].map(n => option(n, n + t(' 分钟'))))),
-              ['codex', 'gemini', 'antigravity', 'workbuddy'].includes(agentId) && h(React.Fragment, null,
-                h('label', null,
-                  t(agentId === 'gemini' ? 'Gemini 模型或思考别名（可选）' : agentId === 'antigravity' ? '模型（可选）' : agentId === 'workbuddy' ? 'WorkBuddy 模型（可选）' : 'Codex 模型（可选）'),
-                  discoveryEnabled && discovery.models.length > 0
-                    ? h(React.Fragment, null,
-                      h('select', { name: 'model', value: modelSelectValue, onChange: e => updateModel(e.target.value) },
-                        option('', t('默认（CLI 自行决定）')),
-                        ...discovery.models.map(item => option(item.id, item.label || item.id)),
-                        option('__custom__', t('自定义输入…'))),
-                      modelIsCustom && h('input', {
-                        name: 'model', value: model, onChange: e => updateModel(e.target.value, true), maxLength: 160, placeholder: t('自定义输入…'),
-                      }))
-                    : h('input', {
-                        name: 'model', value: model, onChange: e => setModel(e.target.value), maxLength: 160,
-                        placeholder: t(agentId === 'gemini' ? '留空使用默认；可填 pro / flash 或 customAliases 别名' : agentId === 'antigravity' ? '留空使用默认；如 gemini-4-neon、gemini-4-carbon' : agentId === 'workbuddy' ? '留空，使用 WorkBuddy 默认配置' : '留空，使用 Codex 默认配置'),
-                      }),
+              agentId && h(React.Fragment, null,
+                h('label', null, t('模型选择'),
+                  h('select', { name: 'model', value: modelSelectValue, onChange: e => updateModel(e.target.value) },
+                    option('', t('跟随 CLI 默认模型') + ' · ' + feeLabel('unknown')),
+                    ...modelOptions(discovery.models, model, { ...editor, agentId, billingModel: model, billing, billingByModel: { ...editor.billingByModel, [model]: billing } })),
                   discoveryEnabled && h('button', {
                     type: 'button', className: 'dshc-text-btn', disabled: discovery.loading, onClick: () => discovery.refresh(),
                   }, discovery.loading ? t('正在刷新模型…') : t('刷新模型'))),
+                model && h('label', null, t('当前模型费用（由你确认）'),
+                  h('select', { value: billing, onChange: e => setBilling(e.target.value) },
+                    ...['unknown','free','subscription','metered'].map(fee => option(fee, feeLabel(fee))))),
+                !discoveryEnabled && h('small', null, t('此 CLI 暂无可靠模型枚举接口，保留已保存模型或使用默认。')),
                 discoveryEnabled && discovery.error && h('p', { role: 'alert', className: 'dshc-group-error' }, discovery.error)),
               agentId === 'antigravity' && renderCliEffort({
                 discovery, model, custom: modelIsCustom, effort, reset: effortNotice, uncontrolled: !discoveryEnabled,
@@ -2942,6 +2931,9 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
     function RoomWork({ room, host, update }) {
       const [error, setError] = React.useState('')
       const [now, setNow] = React.useState(Date.now)
+      const [files, setFiles] = React.useState(null)
+      const [memory, setMemory] = React.useState(room.memory || '')
+      React.useEffect(() => { setMemory(room.memory || ''); setFiles(null) }, [room.id, room.workspaceId])
       const threads = workThreads(room.work)
       const tasks = threads.map(thread => thread.at(-1))
       const active = tasks.filter(activeWork)
@@ -2999,6 +2991,7 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
         h('header', null, h('strong', null, task.name), status(task)),
         reviewModeOf(task) === 'auto' && h('small', null, t('第 {n}/{max} 次提交', { n: task.attempt || 1, max: task.maxAttempts || 3 })),
         current && h('p', null, task.goal),
+        task.writePaths?.length > 0 && h('small', null, t('声明写入：') + task.writePaths.join(', ')),
         task.reviewNote && h('p', { className: 'dshc-duty-note' }, h('strong', null, t('审查意见')), ' · ', task.reviewNote),
         task.fixInstructions && h('p', { className: 'dshc-duty-note' }, h('strong', null, t('修改要求')), ' · ', task.fixInstructions),
         !task.reviewNote && previous?.reviewNote && h('p', { className: 'dshc-duty-note' },
@@ -3017,6 +3010,36 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
             h('button', { type: 'button', className: 'dshc-btn', onClick: () => revise(task) }, t('继续修改')),
             h('small', null, t('继续修改会将要求填入群聊草稿，由你确认发送。'))))
       return h('div', { className: 'dshc-duty' },
+        h('section', { className: 'dshc-settings-block' },
+          h('h3', null, t('调度控制')),
+          h('p', null, t('状态：') + t(({running:'运行中',paused:'已暂停',stopped:'已停止'})[room.dispatchControl] || '运行中')),
+          h('div', { className: 'dshc-duty-actions' },
+            h('button', { type: 'button', className: 'dshc-btn', disabled: room.dispatchControl !== 'running', onClick: () => update('operations', {dispatchControl:'paused'}) }, t('暂停新派工')),
+            h('button', { type: 'button', className: 'dshc-btn', disabled: room.dispatchControl === 'stopped', onClick: () => update('operations', {dispatchControl:'stopped'}) }, t('停止派工及取消运行中的委派')),
+            h('button', { type: 'button', className: 'dshc-btn', disabled: !room.dispatchControl || room.dispatchControl === 'running', onClick: () => update('operations', {dispatchControl:'running'}) }, t('恢复派工'))),
+          h('small', null, t('暂停允许已开始任务完成；停止尝试取消委派，不回滚文件。恢复后请发送继续任务。')),
+          h('label', null, t('协作模式'), h('select', {value: room.workflowMode || 'auto', onChange: e => update('operations', {workflowMode:e.target.value})},
+            option('auto', t('智能调度')), option('serial', t('串行')), option('parallel', t('并行优先')), option('review', t('审查优先')))),
+          h('label', null, t('成本策略'), h('select', {value: room.costPolicy || 'balanced', onChange: e => update('operations', {costPolicy:e.target.value})},
+            option('balanced', t('均衡（按已选模型）')), option('free-only', t('仅派工给标注免费成员')))),
+          h('small', null, t('费用标签并非计费凭证；限制仅作用于主管委派，不控制主管自身或直接对话。')),
+          h('button', { type: 'button', className: 'dshc-btn', onClick: () => update('capability-check', {}) }, t('检测全部成员连接（不调用模型）')),
+          ...(room.capabilities || []).map(item => h('p', {key:item.memberId}, item.name + ' · ' + item.status + ' · ' + t('登录/工具权限待实测'))),
+          h('button', { type: 'button', className: 'dshc-btn', onClick: () => draftPrompt('请主管对全部非主管成员按预算逐个或并行做轻量只读能力检测：实际读取工作目录、运行 python --version；报告工具、退出码、模型来源、权限阻塞，未执行如实说明，禁止写文件及额外付费调用。每人80字内，最后按成员汇总；不得推断为真实执行。') }, t('准备全成员能力检测'))),
+        h('section', {className:'dshc-settings-block'},
+          h('h3', null, t('共享文件')),
+          h('button', {type:'button', className:'dshc-btn', onClick: async () => { try { setFiles(await nativePost('shared-files', {roomId:room.id})) } catch(e) { setError(e.message) } }}, t('读取文件列表')),
+          files && h('div', null, h('small', null, files.entries?.length + t(' 项') + (files.truncated ? t('（部分目录已截断）') : '')),
+            ...(files.entries || []).map(item => h('p', {key:item.path}, item.kind === 'directory' ? '📁 ' : '📄 ', item.path, item.bytes == null ? '' : ' · ' + item.bytes + ' B')))),
+        h('section', {className:'dshc-settings-block'},
+          h('h3', null, t('项目记忆')),
+          h('textarea', {value:memory, maxLength:4000, rows:4, onChange:e=>setMemory(e.target.value), placeholder:t('保存项目经验、约定、有效做法；不要保存密钥')}),
+          h('button', {type:'button', className:'dshc-btn', onClick:()=>update('memory',{memory})}, t('保存记忆')),
+          h('small', null, room.workspaceId ? t('关联工作区的群共享此记忆') : t('仅当前群使用此记忆'))),
+        h('section', {className:'dshc-settings-block'},
+          h('h3', null, t('成员执行统计（已留存分工）')),
+          ...(room.memberStats || []).map(item => h('p',{key:item.memberId}, item.name + ' · ' + item.total + t(' 项 / 验收 ') + item.approved + t(' / 失败 ') + item.failed + t(' / 阻塞 ') + item.blocked + t(' / 返工 ') + item.retries + ' · ' + formatDuration(item.elapsedMs))),
+          h('small', null, t('真实 Token 和实际费用未取得。'))),
         h('section', { className: 'dshc-duty-board', 'aria-label': t('值班板') },
           h('header', { className: 'dshc-duty-title' }, h('h3', null, t('值班板')),
             h('small', null, active.length ? active.length + t(' 项进行中') : t('暂无进行中的分工'))),
@@ -3034,6 +3057,8 @@ button.dshc-group-recipients:hover,button.dshc-direct-binding:hover {background:
             h('button', { key: label, type: 'button', className: 'dshc-btn', onClick: () => draftPrompt(prompt) }, label)))),
         h('section', { className: 'dshc-duty-receipts', 'aria-label': t('分工回执') },
           h('h3', null, t('分工回执')),
+          room.work?.length > 0 && h('details', null, h('summary', null, t('任务流程时间线')),
+            ...room.work.map(task => h('p', {key:task.id}, (task.roundIndex ? '消息轮次 ' + task.roundIndex + ' · ' : '') + task.name + ' · ' + task.goal.slice(0,80) + ' · ' + (task.parentTaskId ? t('返工') + ' · ' : ''), status(task)))),
           !tasks.length && h('p', null, t('主管派工后，可以在这里查看每位成员的任务和结果。')),
           ...threads.map(thread => h('article', { className: 'dshc-duty-receipt', key: thread[0].id },
             submission(thread.at(-1), true, thread.at(-2)),

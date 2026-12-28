@@ -26,6 +26,7 @@
     agent CLI 的最终答案通常在最后）；超时会终止整个进程树，不留孤儿进程。
 """
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -118,6 +119,12 @@ def build_argv(agent_id, cfg, task):
         model = load_conf("CONDUCTOR_CODEX_MODEL")
         if model:
             argv = argv[:2] + ["-m", model] + argv[2:]  # codex exec -m <model> <task>
+    if agent_id == "opencode":
+        model = load_conf("CONDUCTOR_OPENCODE_MODEL")
+        if model:
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*/[a-zA-Z0-9][a-zA-Z0-9._:/-]*", model):
+                raise ValueError("OpenCode model must be provider/model")
+            argv = argv[:2] + ["--model", model] + argv[2:]
     return argv
 
 

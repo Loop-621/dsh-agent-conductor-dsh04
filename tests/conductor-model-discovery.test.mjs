@@ -503,9 +503,9 @@ test('POST /conductor/native/cli-models works through apply auth and serves meta
   // Metadata advertised to the client is derived from the AGY modelsArgv configuration.
   const listed = await hit(route.handler, { url: '/conductor/native/list', headers: { host: HOST_HEADER } })
   assert.equal(listed.status, 200)
-  assert.deepEqual(listed.json.cliAgents.filter(agent => agent.modelsDiscovery === true).map(agent => agent.id), ['antigravity'])
+  assert.deepEqual(listed.json.cliAgents.filter(agent => agent.modelsDiscovery === true).map(agent => agent.id), ['opencode', 'antigravity'])
   assert.equal(listed.json.cliAgents.length >= 10, true)
-  assert.equal(listed.json.cliAgents.every(agent => agent.modelsDiscovery === (agent.id === 'antigravity')), true)
+  assert.equal(listed.json.cliAgents.every(agent => agent.modelsDiscovery === (['opencode', 'antigravity'].includes(agent.id))), true)
   for (const id of ['codex', 'gemini', 'claude-code']) assert.equal(listed.json.cliAgents.find(agent => agent.id === id)?.modelsDiscovery, false)
 
   const saved = await hit(route.handler, {
